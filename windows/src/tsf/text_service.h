@@ -16,11 +16,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../common/composer.h"
 #include "../common/voice.h"
 #include "candidate_window.h"
+#include "tsf_contract.h"
 
 namespace wowtype::tsf {
 
@@ -31,6 +33,7 @@ class TextService final : public ITfTextInputProcessorEx,
                           public ITfKeyEventSink,
                           public ITfCompositionSink,
                           public ITfThreadFocusSink,
+                          public ITfTextLayoutSink,
                           public ITfDisplayAttributeProvider,
                           public TextClient,
                           public VoiceHost {
@@ -51,8 +54,8 @@ public:
     STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr *) override { return S_OK; }
     STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr *) override { return S_OK; }
     STDMETHODIMP OnSetFocus(ITfDocumentMgr *focus, ITfDocumentMgr *previous) override;
-    STDMETHODIMP OnPushContext(ITfContext *) override { return S_OK; }
-    STDMETHODIMP OnPopContext(ITfContext *) override { return S_OK; }
+    STDMETHODIMP OnPushContext(ITfContext *context) override;
+    STDMETHODIMP OnPopContext(ITfContext *context) override;
 
     // ITfKeyEventSink
     STDMETHODIMP OnSetFocus(BOOL) override { return S_OK; }
@@ -72,6 +75,8 @@ public:
     STDMETHODIMP OnSetThreadFocus() override;
     STDMETHODIMP OnKillThreadFocus() override;
 
+    STDMETHODIMP OnLayoutChange(ITfContext *context, TfLayoutCode code, ITfContextView *view) override;
+
     // ITfDisplayAttributeProvider
     STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo **enumInfo) override;
     STDMETHODIMP GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo **info) override;
@@ -82,7 +87,7 @@ public:
     void showCandidates(const CandidatePage *page) override;
     uint32_t previousCharacter() override;
     bool previousCharacterIsReliable() override { return around_.known; }
-    bool allowsTranslation() override { return !around_.password; }
+    bool allowsTranslation() override { return around_.scopeKnown && !around_.password; }
     uint32_t inputHints() override;
     bool canEditAroundCaret() override { return around_.known && around_.editable; }
     std::optional<uint32_t> nextCharacter() override { return around_.known ? around_.next : std::nullopt; }
@@ -111,8 +116,17 @@ private:
     /// 编辑会话里要做的一件事（按顺序做）。
     struct Op {
         enum class Kind { Insert, Mark, MoveCaret, DeletePair } kind;
+        Op(Kind k, std::wstring t, int v) : kind(k), text(std::move(t)), value(v) {}
         std::wstring text;
         int value = 0; // Mark：光标（UTF-16）；MoveCaret：挪几格
+        uint32_t previous = 0;
+        uint32_t next = 0;
+        bool learned = false;
+        bool hasStats = false;
+        bool sensitive = false;
+        std::string source;
+        std::string scheme;
+        int candidateIndex = 0;
     };
     /// 按键之前读到的应用里的情况（同步的只读编辑会话）。读不到时 known 是 false。
     struct Surroundings {
@@ -120,10 +134,45 @@ private:
         uint32_t prev = 0;
         std::optional<uint32_t> next;
         bool editable = false;
+        bool scopeKnown = false;
         bool password = false;
         bool noAutoSpace = false;
     };
+    struct EditBatch {
+        Microsoft::WRL::ComPtr<ITfContext> context;
+        TfClientId clientId = TF_CLIENTID_NULL;
+        std::vector<Op> ops;
+        uint64_t generation = 0;
+        uint64_t epoch = 0;
+        bool cancelled = false;
+        bool completed = false;
+        bool persistAfter = false;
+    };
+    struct PopupRequest {
+        PopupReadTicket ticket{};
+        Microsoft::WRL::ComPtr<ITfContext> context;
+        TfClientId clientId = TF_CLIENTID_NULL;
+        uint64_t epoch = 0;
+        uint64_t focusGeneration = 0;
+        CandidatePage page;
+        CandidateStyle style;
+        bool restoring = false;
+        std::string accent;
+        std::string theme;
+        bool completed = false;
+    };
+    struct PopupResult {
+        std::shared_ptr<PopupRequest> request;
+        Microsoft::WRL::ComPtr<ITfContextView> view;
+        RECT anchor{};
+        uint64_t updatedAt = 0;
+        bool valid = false;
+        bool discardPage = false;
+    };
+    class CallbackScope;
+    class CoreScope;
     struct PendingKey {
+        Microsoft::WRL::ComPtr<ITfContext> context;
         WPARAM wParam;
         LPARAM lParam;
         bool eaten = false;
@@ -134,17 +183,31 @@ private:
     bool processKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam);
     /// 语音键：是就交给 VoiceInput（返回吃没吃），不是返回 nullopt。
     std::optional<bool> voiceKey(ITfContext *context, WPARAM wParam, LPARAM lParam, bool down);
+    static void readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found);
+    bool inputReadCurrent(const FocusReadIdentity &read, ITfContext *context) const;
     void readSurroundings(ITfContext *context);
-    /// 把排着的 ops_ 和候选框交给一个编辑会话做掉（能同步就同步）。
     void flush(ITfContext *context);
-    void applyOps(TfEditCookie ec, ITfContext *context);
-    bool startComposition(TfEditCookie ec, ITfContext *context);
-    void commitText(TfEditCookie ec, ITfContext *context, const std::wstring &text);
-    void setComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text, int cursor);
-    void applyCaretMove(TfEditCookie ec, ITfContext *context, int delta);
-    void applyDeletePair(TfEditCookie ec, ITfContext *context);
+    void drainEdits();
+    void scheduleDeferred();
+    void finishCallback();
+    void runDeferred();
+    void requestPopup(bool contentChanged);
+    void invalidatePopup(bool animate = false);
+    void readPopup();
+    void publishPopup();
+    bool popupCurrent(const PopupRequest &request) const;
+    bool popupInteractive() const;
+    HRESULT applyOps(TfEditCookie ec, const std::shared_ptr<EditBatch> &batch);
+    void editFailed(const std::shared_ptr<EditBatch> &batch, HRESULT result);
+    void setFocusContext(ITfContext *context);
+    bool voiceAllowed();
+    HRESULT startComposition(TfEditCookie ec, ITfContext *context);
+    HRESULT commitText(TfEditCookie ec, ITfContext *context, const std::wstring &text);
+    HRESULT setComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text, int cursor);
+    HRESULT applyCaretMove(TfEditCookie ec, ITfContext *context, int delta);
+    HRESULT applyDeletePair(TfEditCookie ec, ITfContext *context, uint32_t previous, uint32_t next);
     void setAttribute(TfEditCookie ec, ITfContext *context, ITfRange *range, bool on);
-    void updateWindow(TfEditCookie ec, ITfContext *context);
+    void updateWindow(TfEditCookie ec, const std::shared_ptr<PopupRequest> &request);
     /// 结束组字：打的字母原样上屏（换输入框、点了别处、切走输入法），和 macOS 一样。
     void endComposition();
     /// 换到别的窗口、别的应用（WindowMode，#254）：window 是现在输入框所在的顶层窗口，appChanged 是这个应用
@@ -163,6 +226,7 @@ private:
     TfClientId clientId_ = TF_CLIENTID_NULL;
     DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
     DWORD threadFocusSinkCookie_ = TF_INVALID_COOKIE;
+    DWORD layoutSinkCookie_ = TF_INVALID_COOKIE;
     bool keySinkAdvised_ = false;
     TfGuidAtom inputAttribute_ = TF_INVALID_GUIDATOM;
 
@@ -171,6 +235,31 @@ private:
     Microsoft::WRL::ComPtr<ITfContext> focusContext_;
     /// OnCompositionTerminated 里：组字已经被应用结束了，只能改它的字，不能再 EndComposition
     bool terminating_ = false;
+    bool finishingComposition_ = false;
+    bool abandonComposition_ = false;
+    bool drainingEdits_ = false;
+    bool activated_ = false;
+    bool deferredNeeded_ = false;
+    bool deferredRunning_ = false;
+    unsigned callbackDepth_ = 0;
+    uint64_t activationEpoch_ = 0;
+    uint64_t applyingEpoch_ = 0;
+    uint64_t compositionEpoch_ = 0;
+    uint64_t popupRevision_ = 0;
+    uint64_t publishedRevision_ = 0;
+    uint64_t publishedEpoch_ = 0;
+    uint64_t publishedFocus_ = 0;
+    PopupReadGate popupReads_;
+    std::optional<PopupResult> popupResult_;
+    bool hideRequested_ = false;
+    bool hideAnimated_ = false;
+    bool commitAnimation_ = false;
+    bool threadFocused_ = false;
+    uint64_t focusSession_ = 0;
+    uint64_t focusGeneration_ = 0;
+    SerialEditQueue<EditBatch> editQueue_;
+    Microsoft::WRL::ComPtr<ITfContext> voiceContext_;
+    uint64_t voiceGeneration_ = 0;
 
     std::unique_ptr<Composer> composer_;
     std::unique_ptr<CandidateWindow> window_;
@@ -183,7 +272,13 @@ private:
     std::optional<CandidatePage> page_;
     bool pageDirty_ = false;
     bool modeHint_ = false;
+    bool popupRestorePending_ = false;
+    bool sampleClipboardPending_ = false;
+    bool sampleClipboardReady_ = false;
     RECT anchor_{};
+    Microsoft::WRL::ComPtr<ITfContextView> anchorView_;
+    bool anchorValid_ = false;
+    uint64_t anchorUpdatedAt_ = 0;
     Surroundings around_;
     /// 最近上屏或交给应用的最后一个字。读不到光标前的字时用它兜底（和 macOS 一样）。
     uint32_t lastInserted_ = 0;

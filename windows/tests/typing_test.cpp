@@ -492,10 +492,7 @@ int peerWait(const std::wstring &dir) {
     check(afterForget.size() == 1 && afterForget != wanted, "B：A 在另一个进程里忘掉的字，B 也忘了",
           L"A 忘掉的 " + wanted + L"，现在 " + afterForget);
     // 让 B 存一次盘（存之前先合并 A 存的：A 忘掉的不会被 B 写回去）
-    pump(3000);
-    typeKeys("a");
-    tap(VK_ESCAPE);
-    pump(2000);
+    pump(5000);
     writeFile(dir + L"\\b-saved", afterForget);
     return g_failures;
 }
@@ -529,10 +526,7 @@ int peerLearn(const std::wstring &dir) {
     check(picked.size() == 1 && picked != before, "A：选了 shi 的第三个候选", picked);
     check(top == picked, "A：选了几次以后它排到了第一", L"选的 " + picked + L"，现在第一 " + top);
     // 等存盘（学到了词最多隔 2 秒存一次，存盘在核心的线程上）
-    pump(4000);
-    typeKeys("a");
-    tap(VK_ESCAPE);
-    pump(2000);
+    pump(6000);
     writeFile(dir + L"\\learned", top);
     // B 看过了：A 用 Ctrl+退格忘掉第一个候选（学到的那个），马上存
     check(waitForFile(dir + L"\\b-checked", 120000), "A：等到 B 看过");

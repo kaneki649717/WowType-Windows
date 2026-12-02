@@ -5,7 +5,8 @@
 //! 没有模型时按热键只给一句提示（VOICE_ERROR + MODEL_MISSING），什么也不做。
 //!
 //! 线程：
-//! - 插件线程只调 `wowtype_voice_*`，这些函数都不阻塞（不开设备、不解码）；
+//! - 插件线程调用非阻塞的录音接口（不开设备、不解码）；
+//! - `wowtype_voice_validate_model` 同步读取并校验模型，只应在设置的后台线程调用；
 //! - 每次说话起一个工作线程：开麦克风、分帧、VAD、喂识别、出中间结果，结束时整段定稿；
 //! - 模型的加载在单独的线程里，只做一次。说话时模型还没读完，音频先攒着，好了再补喂。
 //!
@@ -531,6 +532,35 @@ impl Worker {
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_voice_validate_model(model_dir: *const c_char) -> c_int {
+    let result = std::panic::catch_unwind(|| -> Result<(), String> {
+        if model_dir.is_null() {
+            return Err("语音模型目录不能为空".into());
+        }
+        let dir = unsafe { CStr::from_ptr(model_dir) }
+            .to_str()
+            .map_err(|_| "语音模型目录不是有效 UTF-8".to_string())?;
+        if dir.is_empty() {
+            return Err("语音模型目录不能为空".into());
+        }
+        wtlocal::Model::load(Path::new(dir))
+            .map(|_| ())
+            .map_err(|error| format!("语音模型校验失败：{error:#}"))
+    });
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => {
+            crate::ffi::set_last_error(error);
+            -1
+        }
+        Err(_) => {
+            crate::ffi::set_last_error("语音模型校验异常，原模型未改动");
+            -1
+        }
+    }
+}
+
 /// 创建语音句柄；model_dir 为 NULL/空串时用默认目录（~/.local/share/wowtype/wtlocal）。
 /// 不碰麦克风、不读模型，第一次按热键时才读；从来不下载（模型在设置界面里下载）。
 #[no_mangle]
@@ -641,6 +671,35 @@ pub unsafe extern "C" fn wowtype_voice_set_silence_timeout(voice: *mut WowtypeVo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_model_rejects_invalid_paths_without_recording() {
+        unsafe {
+            assert_eq!(wowtype_voice_validate_model(std::ptr::null()), -1);
+            assert_eq!(wowtype_voice_validate_model(b"\0".as_ptr().cast()), -1);
+            let invalid = [0xff_u8, 0];
+            assert_eq!(wowtype_voice_validate_model(invalid.as_ptr().cast()), -1);
+        }
+    }
+
+    #[test]
+    fn validate_model_rejects_missing_and_corrupt_files_without_mutation() {
+        let root = std::env::temp_dir().join(format!(
+            "wowtype-validate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let croot = CString::new(root.to_str().unwrap()).unwrap();
+        unsafe { assert_eq!(wowtype_voice_validate_model(croot.as_ptr()), -1) };
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("model.xnet"), b"not an xnet model").unwrap();
+        std::fs::write(root.join("dict.decoder.utf8.txt"), "0 你\n").unwrap();
+        unsafe { assert_eq!(wowtype_voice_validate_model(croot.as_ptr()), -1) };
+        assert_eq!(std::fs::read(root.join("model.xnet")).unwrap(), b"not an xnet model");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn idle_until_key_and_cancel_resets() {

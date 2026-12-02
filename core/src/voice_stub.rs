@@ -1,4 +1,4 @@
-//! 不带 voice 特性编译时的语音接口：`wowtype_voice_new` 返回 NULL，其余什么也不做。
+//! 不带 voice 特性编译时的语音接口：`wowtype_voice_new` 返回 NULL，模型校验返回明确错误。
 //! 这样头文件不用分两套，插件见到 NULL 就不接语音热键。
 
 #![allow(clippy::missing_safety_doc)]
@@ -9,6 +9,11 @@ pub struct WowtypeVoice;
 
 static EMPTY: [u8; 1] = [0];
 
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_voice_validate_model(_model_dir: *const c_char) -> c_int {
+    crate::ffi::set_last_error("核心未启用 voice 特性，无法校验语音模型");
+    -1
+}
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_voice_new(_model_dir: *const c_char) -> *mut WowtypeVoice {
     std::ptr::null_mut()

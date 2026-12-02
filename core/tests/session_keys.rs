@@ -3472,6 +3472,47 @@ fn backspace_after_composing_twice_unlearns_the_new_word() {
     assert!(engine.is_new_word("霜频阁"), "回到第一次以后的样子");
 }
 
+#[test]
+fn a_composed_name_is_recalled_after_confirmation_and_undo_is_reversible() {
+    let lexicon: Arc<dyn Lexicon> = Arc::new(
+        MemoryLexicon::from_tsv_str(concat!(
+            "ruan yu chen\t软玉尘\t100000000\n",
+            "ruan\t软\t10000\n",
+            "ruan\t阮\t1\n",
+            "yu\t玉\t10000\n",
+            "yu\t昱\t1\n",
+            "chen\t尘\t10000\n",
+            "chen\t辰\t1\n",
+        ))
+        .unwrap(),
+    );
+    let engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
+    let compose = |session: &mut Session<'_>| {
+        type_keys(session, "ruanyuchen");
+        choose_text(session, "阮");
+        choose_text(session, "昱");
+        let frame = choose_text(session, "辰");
+        assert_eq!(frame.commit.as_deref(), Some("阮昱辰"));
+    };
+    let mut session = with_engine(&engine);
+    compose(&mut session);
+    assert!(engine.is_new_word("阮昱辰"));
+    assert!(!engine.user_words().iter().any(|(_, word, _)| word == "阮昱辰"));
+    compose(&mut session);
+    assert!(engine.user_words().iter().any(|(_, word, _)| word == "阮昱辰"));
+    let mut probe = with_engine(&engine);
+    type_keys(&mut probe, "ruanyuchen");
+    assert_eq!(texts(&mut probe)[0], "阮昱辰", "姓名应排在通用高频同音词前面");
+    type_keys(&mut session, "<bs>");
+    assert_eq!(engine.history_count("阮昱辰"), 1);
+    assert!(engine.is_new_word("阮昱辰"));
+    assert!(!engine.user_words().iter().any(|(_, word, _)| word == "阮昱辰"));
+    compose(&mut session);
+    let mut again = with_engine(&engine);
+    type_keys(&mut again, "ruanyuchen");
+    assert_eq!(texts(&mut again)[0], "阮昱辰", "撤销后重新确认仍能学回姓名");
+}
+
 // ---- 上屏以后的联想 ----
 
 /// 词级模型里「你好」后面常跟「世界」「吗」，还有标点、单个字母、「你好」本身（这些不该出来）。
@@ -4569,4 +4610,36 @@ fn trace_stays_out_of_password_fields() {
     type_keys(&mut session, "nihao<sp>");
     session.set_trace(false);
     assert!(session.take_trace().is_empty());
+}
+
+#[test]
+fn shift_refreshes_sensitive_hints_and_preserves_legacy_zero_hints() {
+    use wowtype_core::session::{key_hints, KeyAction, Mode};
+    let mut session = with(engine());
+    session.configure(Config { translate_mode: true, ..Config::default() });
+    session.set_mode(Mode::English);
+    let private = key_hints::NO_TRANSLATE | key_hints::NO_LEARN;
+    session.key(&Key { hints: private, ..shift(keysym::SHIFT_L, false, 1000) });
+    let frame = session.key(&shift(keysym::SHIFT_L, true, 1080));
+    assert_eq!(frame.mode, Mode::Chinese);
+    session.set_mode(Mode::English);
+    tap_shift(&mut session, 2000);
+    assert_eq!(session.mode(), Mode::Chinese);
+    session.key(&Key { action: KeyAction::Observe, ..Key::default() });
+    session.set_mode(Mode::English);
+    tap_shift(&mut session, 3000);
+    assert_eq!(session.mode(), Mode::Translate);
+}
+
+#[test]
+fn first_shift_in_private_context_cannot_start_one_shot_translation() {
+    use wowtype_core::session::{key_hints, Mode};
+    let t: &'static FakeTranslator = Box::leak(Box::default());
+    let mut session = one_shot_session(t, true);
+    for (release, at) in [(false, 1000), (true, 1080), (false, 1250), (true, 1330)] {
+        let key = Key { hints: key_hints::NO_TRANSLATE | key_hints::NO_LEARN,
+                        ..shift(keysym::SHIFT_L, release, at) };
+        assert_ne!(session.key(&key).mode, Mode::Translate);
+    }
+    assert_eq!(session.mode(), Mode::Chinese);
 }

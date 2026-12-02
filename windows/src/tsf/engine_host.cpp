@@ -22,10 +22,8 @@ namespace wowtype::tsf {
 
 namespace {
 
-/// 学到了词以后最多隔这么久存一次（毫秒）。Linux、macOS 是一个输入法进程，攒 20 次上屏再存；Windows 上每个应用
-/// 进程各有一个引擎，学到的要尽快写下去，别的应用下一次按键时合并进来（mergeLearning），学到的词才几秒内各处都有。
-/// 写文件在核心的存盘线程上，不挡打字。
-constexpr ULONGLONG kSaveAfterMs = 2000;
+constexpr ULONGLONG kLearningStartRetryMs = 5000;
+constexpr ULONGLONG kLearningErrorLogMs = 30000;
 /// 翻页时一个音节的字要列全（yi 有八百多个字），候选上限给 1000（和 macOS 一样）。
 constexpr unsigned kMaxCandidates = 1000;
 
@@ -150,10 +148,8 @@ void EngineHost::checkForChanges() {
         loadConfig();
     }
     if (WowtypeEngineHandle *engine = engine_.load()) {
-        // 别的应用进程刚存过学到的词：合并进来；自己攒着没存的、隔了一会儿了：存
-        mergeLearning(engine);
-        if (commitsSinceSave_ > 0 && GetTickCount64() - lastSave_ >= kSaveAfterMs) {
-            save();
+        if (startLearning(engine) && wowtype_engine_poll_learning(engine) < 0) {
+            logLearningError(L"学习存储后台报告（将继续重试）：");
         }
         const std::wstring custom = dataDir() + L"\\custom.tsv";
         if (!sameStamp(fileStamp(custom), customStamp_)) {
@@ -258,8 +254,8 @@ WowtypeEngineHandle *EngineHost::makeEngine() {
     if (!nnlm.empty() && wowtype_engine_load_nnlm(engine, narrow(nnlm).c_str()) < 0) {
         log(L"整句增强模型载入失败 " + nnlm);
     }
-    wowtype_engine_load_user_dict(engine, narrow(dataDir() + L"\\user.tsv").c_str());
-    wowtype_engine_load_history(engine, narrow(dataDir() + L"\\history.tsv").c_str());
+    learningDataDir_ = narrow(dataDir());
+    startLearning(engine);
     return engine;
 }
 
@@ -301,77 +297,44 @@ void EngineHost::ensureLoading() {
         }
         applyEngineSettings(engine);
         customStamp_ = FILETIME{};
-        userStamp_ = fileStamp(dataDir() + L"\\user.tsv");
-        historyStamp_ = fileStamp(dataDir() + L"\\history.tsv");
         engine_.store(engine);
         log(L"词库载入好了");
     }).detach();
 }
 
-void EngineHost::didCommit() {
-    ++commitsSinceSave_;
-    if (GetTickCount64() - lastSave_ >= kSaveAfterMs) {
-        save();
+bool EngineHost::startLearning(WowtypeEngineHandle *engine) {
+    if (learningStarted_) return true;
+    const ULONGLONG now = GetTickCount64();
+    if (now < nextLearningStart_) return false;
+    if (wowtype_engine_start_learning(engine, learningDataDir_.c_str()) == 0) {
+        learningStarted_ = true;
+        nextLearningStart_ = 0;
+        return true;
     }
+    nextLearningStart_ = now + kLearningStartRetryMs;
+    logLearningError(L"学习存储线程启动失败（稍后重试）：");
+    return false;
 }
 
-void EngineHost::mergeLearning(WowtypeEngineHandle *engine) {
-    const std::wstring userPath = dataDir() + L"\\user.tsv";
-    const std::wstring historyPath = dataDir() + L"\\history.tsv";
-    // 上次后台写失败了现在才知道：记下来，下次接着存
-    if (wowtype_engine_save_wait(engine, 0) < 0) {
-        const char *error = wowtype_last_error();
-        log(L"保存用户词库或输入习惯失败：" + widen(error ? error : ""));
-        commitsSinceSave_ = std::max(commitsSinceSave_, 1);
-    }
-    // 每个应用进程各有一个引擎、各存各的：文件和上次合并时不一样了（别的进程存过，也可能是自己刚存的）就合并进来。
-    // 合并自己存的没关系：用户词留大的频次、输入习惯同一条留最近用过的（核心的 load 就是这么合并的），不会往回改。
-    // 以前只认「不是自己写的」：自己的存盘写完的那一刻别的进程也写过，就当成自己的、漏了（CI 的两个进程测试抓到的）。
-    // 哪个变了两个都读，先读输入习惯：里面有别的应用忘掉的词（f 行），读用户词库时按它去掉；忘掉以后又学到的，
-    // 输入习惯里的热度更新，读用户词库时就留着
-    const FILETIME userNow = fileStamp(userPath);
-    const FILETIME historyNow = fileStamp(historyPath);
-    if (sameStamp(userNow, userStamp_) && sameStamp(historyNow, historyStamp_)) {
-        return;
-    }
-    const int history = wowtype_engine_load_history(engine, narrow(historyPath).c_str());
-    const int user = wowtype_engine_load_user_dict(engine, narrow(userPath).c_str());
-    userStamp_ = userNow;
-    historyStamp_ = historyNow;
-    trace(L"合并别的应用存的学习数据：输入习惯 " + std::to_wstring(history) + L" 条，用户词 " + std::to_wstring(user) + L" 条");
+void EngineHost::logLearningError(const wchar_t *operation) {
+    const char *error = wowtype_last_error();
+    const std::wstring message = widen(error ? error : "");
+    const ULONGLONG now = GetTickCount64();
+    if (now < nextLearningErrorLog_) return;
+    nextLearningErrorLog_ = now + kLearningErrorLogMs;
+    log(std::wstring(operation) + message);
 }
 
-void EngineHost::didForget() {
-    ++commitsSinceSave_;
-    save();
-}
+void EngineHost::didCommit() { save(); }
 
-void EngineHost::save(bool wait) {
+void EngineHost::didForget() { save(); }
+
+void EngineHost::save() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     WowtypeEngineHandle *engine = engine_.load();
-    if (!engine) {
-        return;
-    }
-    // 先把别的进程存过的合并进来，再写
-    mergeLearning(engine);
-    if (commitsSinceSave_ > 0) {
-        lastSave_ = GetTickCount64();
-        CreateDirectoryW(dataDir().c_str(), nullptr);
-        const bool dict = wowtype_engine_save_user_dict_async(engine, narrow(dataDir() + L"\\user.tsv").c_str()) == 0;
-        const bool history =
-            wowtype_engine_save_history_async(engine, narrow(dataDir() + L"\\history.tsv").c_str()) == 0;
-        if (dict && history) {
-            commitsSinceSave_ = 0;
-        }
-        if (!dict || !history) {
-            log(L"存学习数据交不出去（下次接着存）");
-        } else {
-            trace(L"存学习数据（后台写）");
-        }
-    }
-    if (wait && wowtype_engine_save_wait(engine, -1) < 0) {
-        const char *error = wowtype_last_error();
-        log(L"保存用户词库或输入习惯失败：" + widen(error ? error : ""));
+    if (!engine || !startLearning(engine)) return;
+    if (wowtype_engine_save_learning_async(engine) < 0) {
+        logLearningError(L"学习存储请求失败（稍后重试）：");
     }
 }
 

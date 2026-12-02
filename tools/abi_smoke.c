@@ -77,6 +77,10 @@ int main(int argc, char **argv) {
     wowtype_candidates_free(c);
     wowtype_engine_set_typo_correction(e, 1);
     check(wowtype_engine_set_max_candidates(e, 5) == 0, "set_max_candidates");
+    c = wowtype_engine_input(e, "tian");
+    check(c && wowtype_candidates_len(c) > 0 && wowtype_candidates_len(c) <= 5,
+          "max_candidates: nonempty and at most 5");
+    wowtype_candidates_free(c);
 
     check(wowtype_engine_record_selection(e, "你好") == 0, "record_selection");
     check(wowtype_engine_set_context(e, "今天") == 0, "set_context");
@@ -117,9 +121,11 @@ int main(int argc, char **argv) {
     check(c && has_candidate(c, "中国"), "shuangpin: vsgo -> 中国");
     wowtype_candidates_free(c);
     check(wowtype_engine_set_shuangpin_abbrev(e, 1) == 0, "set_shuangpin_abbrev");
+    check(wowtype_engine_set_max_candidates(e, 1000) == 0, "shuangpin abbrev: test capacity");
     c = wowtype_engine_input(e, "vg"); /* 自然码 v = zh：只打声母 zh g */
     check(c && has_candidate(c, "中国"), "shuangpin abbrev: vg -> 中国");
     wowtype_candidates_free(c);
+    check(wowtype_engine_set_max_candidates(e, 5) == 0, "shuangpin abbrev: restore capacity");
     check(wowtype_engine_set_shuangpin_abbrev(NULL, 1) == -1, "set_shuangpin_abbrev(NULL) 返回 -1");
     wowtype_engine_set_shuangpin(e, 0);
 
@@ -399,6 +405,9 @@ int main(int argc, char **argv) {
 
     /* ABI 1.16：点按说话的静音超时（只建句柄，不开麦克风、不读模型）；NULL 什么也不做 */
     {
+        check(wowtype_voice_validate_model("/nonexistent/wowtype-abi-smoke") == -1,
+              "voice: validate missing model fails without capture");
+        check(wowtype_last_error() && strlen(wowtype_last_error()) > 0, "voice: validation error available");
         WowtypeVoice *voice = wowtype_voice_new("/nonexistent/wowtype-abi-smoke");
         wowtype_voice_set_silence_timeout(voice, 0);
         wowtype_voice_set_silence_timeout(voice, 5000);

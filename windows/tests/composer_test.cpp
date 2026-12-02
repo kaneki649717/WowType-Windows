@@ -7,6 +7,8 @@
 // 没给词库时自己写一份小词库（shi 有 3 页候选，测翻页）。
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -27,6 +29,8 @@
 #include "look.h"
 #include "translate_engine.h"
 #include "utf.h"
+#include "pending_clipboard.h"
+#include "voice_model_install.h"
 #include "voice.h"
 
 using namespace wowtype;
@@ -248,6 +252,87 @@ int main(int argc, char **argv) {
         check(isModifierKey(vk::shift) && isModifierKey(vk::lwin) && !isModifierKey('A'), "修饰键");
         check(utf16Offset("你好a", 6) == 2 && utf16Offset("😀a", 4) == 2, "UTF-8 偏移转 UTF-16");
         check(utf16To8(utf8To16("你好😀")) == "你好😀", "UTF-8 ⇄ UTF-16");
+        check(utf16Offset("😀a", 1) == 0 && utf16Offset("😀a", 3) == 0 &&
+                  utf16Offset("😀a", 4) == 2 && utf16Offset("你好a", 4) == 1,
+              "UTF-8 中间字节偏移向前对齐完整码点");
+        check(utf16Offset("😀a", -1) == 0 && utf16Offset("😀a", 100) == 3,
+              "UTF-8 偏移夹紧范围");
+        check(utf8To16(std::string("\xC0\xAF", 2)) == std::u16string(2, u'\uFFFD') &&
+                  utf8To16(std::string("\xED\xA0\x80", 3)) == std::u16string(3, u'\uFFFD') &&
+                  utf8To16(std::string("\xF4\x90\x80\x80", 4)) == std::u16string(4, u'\uFFFD'),
+              "拒绝 overlong、代理区和越界 UTF-8，逐坏字节替换");
+        check(utf8To16(std::string("\xF0\x9F", 2)) == std::u16string(2, u'\uFFFD') &&
+                  utf16To8(std::u16string{char16_t(0xD800), u'a', char16_t(0xDC00)}) == "�a�",
+              "截断 UTF-8 和孤立 UTF-16 代理统一替换");
+        check(utf16To8(utf8To16("𠀀👩‍💻")) == "𠀀👩‍💻", "扩展汉字与 ZWJ Emoji 往返");
+        std::string invalidScalar;
+        appendUtf8(invalidScalar, 0x110000);
+        appendUtf8(invalidScalar, 0xD800);
+        check(invalidScalar == "��", "UTF-8 编码拒绝非法 Unicode 标量");
+        const KeyInput hardware{'a', 0, false, 0x1e, true};
+        check(hardware.code == 0x1e && hardware.repeat && KeyInput::character('a').code == 0 &&
+                  !KeyInput::character('a').repeat,
+              "硬件扫描码和重复标志保留默认兼容");
+    }
+
+    {
+        PendingClipboard pending;
+        int attempts = 0;
+        pending.receive("远端一");
+        check(!pending.retry([&](const std::string &) { ++attempts; return false; }) && pending.pending(),
+              "剪贴板忙时保留最新远端内容");
+        pending.receive("远端二");
+        std::string written;
+        check(pending.retry([&](const std::string &text) { written = text; return true; }) &&
+                  written == "远端二" && !pending.pending() && attempts == 1,
+              "剪贴板恢复后重试最新项，成功后才清除");
+        check(!pending.retry([&](const std::string &) { ++attempts; return true; }) && attempts == 1,
+              "没有 pending 不重复写剪贴板");
+    }
+
+    {
+        const auto modelRoot = dir / "voice-model-install";
+        const auto source = modelRoot / "source";
+        const auto target = modelRoot / "wtlocal";
+        std::filesystem::create_directories(source);
+        std::filesystem::create_directories(target);
+        std::ofstream(target / "old.xnet") << "old";
+        std::string error;
+        std::size_t copied = 0;
+        const auto accept = [](const std::filesystem::path &, std::string &) { return true; };
+        check(!voice_model::install(target, target, accept, error, copied) && copied == 0 &&
+                  std::filesystem::exists(target / "old.xnet"),
+              "语音来源等于目标时拒绝安装");
+        check(!voice_model::install(modelRoot, target, accept, error, copied) && copied == 0 &&
+                  std::filesystem::exists(target / "old.xnet"),
+              "语音来源包含目标父目录时拒绝递归暂存");
+        const auto nestedTarget = modelRoot / "new" / "deeper" / "wtlocal";
+        check(!voice_model::install(modelRoot, nestedTarget, accept, error, copied) && copied == 0 &&
+                  !std::filesystem::exists(modelRoot / "new"),
+              "语音祖先来源在创建不存在的目标父目录前拒绝");
+        check(!voice_model::install(source, target, accept, error, copied) && copied == 0 &&
+                  std::filesystem::exists(target / "old.xnet"),
+              "语音零复制失败，保留旧模型");
+        std::ofstream(source / "model.xnet") << "new-model";
+        check(!voice_model::install(source, target, accept, error, copied) &&
+                  std::filesystem::exists(target / "old.xnet"),
+              "语音缺词表失败，保留旧模型");
+        std::ofstream(source / "dict.decoder.utf8.txt") << "词表";
+        const auto reject = [](const std::filesystem::path &, std::string &failure) { failure = "broken model"; return false; };
+        check(!voice_model::install(source, target, reject, error, copied) &&
+                  std::filesystem::exists(target / "old.xnet") && !std::filesystem::exists(target / "model.xnet"),
+              "语音试加载失败，不覆盖旧目录");
+        check(voice_model::install(source, target, accept, error, copied) && copied == 2 &&
+                  !std::filesystem::exists(target / "old.xnet") && std::filesystem::exists(target / "model.xnet"),
+              "语音校验成功后整体切换模型与词表");
+        std::filesystem::create_directories(source / "nested");
+        std::ofstream(source / "nested" / "model.xnet") << "duplicate";
+        check(!voice_model::install(source, target, accept, error, copied) &&
+                  std::filesystem::exists(target / "model.xnet"),
+              "语音重复文件名拒绝覆盖暂存或正式模型");
+        std::filesystem::remove(source / "nested" / "model.xnet");
+        std::ofstream(source / "dict.decoder.utf8.txt", std::ios::trunc);
+        check(!voice_model::install(source, target, accept, error, copied), "语音空词表拒绝安装");
     }
 
     // ---------------------------------------------------------------- 语音键（和 macOS 的 VoiceKey、Linux 的键名一样）
@@ -441,6 +526,81 @@ int main(int argc, char **argv) {
               translate::testSummary("Hello\n", 0.84));
         check(translate::testSummary("\nHi\nthere", 3.0) == "✓ 你好 → Hi（3.0 秒），有点慢，可以换个小一点的模型",
               "测试连接：取第一行，慢了提一句", translate::testSummary("\nHi\nthere", 3.0));
+    }
+
+    {
+        const Config candidateDefaults;
+        check(candidateDefaults.number("CandidateSpacing") == 8 &&
+                  candidateDefaults.number("CandidateTextFontSize") == 0 &&
+                  candidateDefaults.number("CandidateNumberFontSize") == 0 &&
+                  candidateDefaults.number("CandidateCornerRadius") == 4 &&
+                  candidateDefaults.flag("CandidateNumberDot") && candidateDefaults.candidateFontSize() == 17,
+              "Windows 候选外观默认值保留原布局字号和自动绘制字号");
+        const Config low = Config::parse("CandidateSpacing=-1\nCandidateTextFontSize=-2\n"
+                                         "CandidateNumberFontSize=-3\nCandidateCornerRadius=-4\n");
+        check(low.number("CandidateSpacing") == 0 && low.number("CandidateTextFontSize") == 0 &&
+                  low.number("CandidateNumberFontSize") == 0 && low.number("CandidateCornerRadius") == 0,
+              "候选间距、绘制字号和圆角的负值夹到零，自动字号与方角可保存");
+        const Config high = Config::parse("CandidateSpacing=41\nCandidateTextFontSize=80\n"
+                                          "CandidateNumberFontSize=999\nCandidateCornerRadius=25\n"
+                                          "CandidateNumberDot=false\n");
+        check(high.number("CandidateSpacing") == 40 && high.number("CandidateTextFontSize") == 40 &&
+                  high.number("CandidateNumberFontSize") == 40 && high.number("CandidateCornerRadius") == 24 &&
+                  high.flag("CandidateNumberDot"),
+              "候选外观超范围值分别夹到上界，序号句点开关仍区分大小写");
+        Config styled = Config::parse("CandidateFontSize=23\nCandidateSpacing=14\nCandidateTextFontSize=26\n"
+                                     "CandidateNumberFontSize=18\nCandidateCornerRadius=7\nCandidateNumberDot=False\n");
+        const Config beforeInvalid = styled;
+        for (const auto *key : {"CandidateSpacing", "CandidateTextFontSize", "CandidateNumberFontSize",
+                                "CandidateCornerRadius"}) {
+            styled.setValue(key, "12px");
+        }
+        styled.setValue("CandidateNumberDot", "true");
+        check(styled == beforeInvalid, "候选外观的非法更新保留已设置的值，不重置用户配置");
+        const std::string styledText = styled.serialized(nullptr);
+        check(Config::parse(styledText) == styled && styled.serialized(&styledText) == styledText &&
+                  styledText.find("\nCandidateSpacing=14\n") != std::string::npos &&
+                  styledText.find("\nCandidateTextFontSize=26\n") != std::string::npos &&
+                  styledText.find("\nCandidateNumberFontSize=18\n") != std::string::npos &&
+                  styledText.find("\nCandidateCornerRadius=7\n") != std::string::npos &&
+                  styledText.find("\nCandidateNumberDot=False\n") != std::string::npos,
+              "五项候选外观从模板保存后逐项往返，再次保存不变", styledText);
+        styled.setValue("CandidateTextFontSize", "0");
+        styled.setValue("CandidateNumberFontSize", "0");
+        styled.setValue("CandidateNumberDot", "True");
+        const std::string automaticText = styled.serialized(&styledText);
+        const Config automatic = Config::parse(automaticText);
+        check(automatic == styled && automatic.candidateFontSize() == 23 &&
+                  automatic.number("CandidateTextFontSize") == 0 && automatic.number("CandidateNumberFontSize") == 0 &&
+                  automatic.flag("CandidateNumberDot"),
+              "恢复自动绘制字号和序号句点会保存零值，并保留原布局字号", automaticText);
+        const std::string candidateTemplate = Config::templateText();
+        check(candidateTemplate.find("\n# CandidateSpacing=8\n") != std::string::npos &&
+                  candidateTemplate.find("\n# CandidateTextFontSize=0\n") != std::string::npos &&
+                  candidateTemplate.find("\n# CandidateNumberFontSize=0\n") != std::string::npos &&
+                  candidateTemplate.find("\n# CandidateCornerRadius=4\n") != std::string::npos &&
+                  candidateTemplate.find("\n# CandidateNumberDot=True\n") != std::string::npos,
+              "新建配置模板列出五项 Windows 候选外观的注释默认值");
+        const Config base = Config::parse("CandidateFontSize=23\n");
+        Config window = base;
+        window.setValue("CandidateSpacing", "14");
+        window.setValue("CandidateTextFontSize", "26");
+        window.setValue("CandidateNumberDot", "False");
+        const std::string edited = "# 手动调整\r\nCandidateFontSize=23\r\nCandidateSpacing=22\r\n"
+                                   "CandidateTextFontSize=0\r\nCandidateNumberFontSize=19\r\n"
+                                   "CandidateCornerRadius=12\r\nCandidateNumberDot=True\r\n"
+                                   "FutureCandidateSetting=keep\r\n\r\n[Other]\r\nCandidateSpacing=39\r\n";
+        const std::string mergedText = window.merged(base, &edited);
+        const Config merged = Config::parse(mergedText);
+        check(merged.candidateFontSize() == 23 && merged.number("CandidateSpacing") == 14 &&
+                  merged.number("CandidateTextFontSize") == 26 && merged.number("CandidateNumberFontSize") == 19 &&
+                  merged.number("CandidateCornerRadius") == 12 && !merged.flag("CandidateNumberDot"),
+              "候选外观合并只覆盖窗口改过的项，保留外部改过的序号字号和圆角", mergedText);
+        check(mergedText.find("# 手动调整\r\n") == 0 &&
+                  mergedText.find("FutureCandidateSetting=keep\r\n") != std::string::npos &&
+                  mergedText.find("[Other]\r\nCandidateSpacing=39\r\n") != std::string::npos &&
+                  window.merged(base, &mergedText) == mergedText,
+              "候选外观合并保留注释、未知项、分组和 CRLF，再次合并不变", mergedText);
     }
 
     // ---------------------------------------------------------------- 写回设置文件（和 macOS 的 serialized、merged 同名用例）
@@ -1356,6 +1516,77 @@ int main(int argc, char **argv) {
         check(lines().size() == 1, "开发者模式关掉以后不再记");
         check(wowtype_devlog_clear(devlog.c_str()) == 0 && lines().empty(), "清空打字记录");
         wowtype_devlog_set_app(nullptr);
+    }
+
+    {
+        const auto store = (dir / "learning-shared").string();
+        auto *a = wowtype_engine_new(lexicon.c_str(), nullptr);
+        auto *b = wowtype_engine_new(lexicon.c_str(), nullptr);
+        check(a && b, "学习事务：两个独立引擎创建成功");
+        const auto ready = [](WowtypeEngineHandle *e) {
+            for (int i = 0; i < 800; ++i) {
+                const int result = wowtype_engine_poll_learning(e);
+                if (result != 0) return result == 1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        const auto has = [](WowtypeEngineHandle *e, const char *input, const char *word) {
+            auto *candidates = wowtype_engine_input(e, input);
+            bool found = false;
+            for (size_t i = 0; candidates && i < wowtype_candidates_len(candidates); ++i) {
+                const char *text = wowtype_candidates_text(candidates, i);
+                found = found || (text && std::string(text) == word);
+            }
+            wowtype_candidates_free(candidates);
+            return found;
+        };
+        if (a && b) {
+            check(wowtype_engine_start_learning(a, store.c_str()) == 0 &&
+                      wowtype_engine_start_learning(b, store.c_str()) == 0,
+                  "学习事务：启动两个后台存储客户端");
+            const bool initialized = ready(a) && ready(b);
+            check(initialized, "学习事务：后台完成初载，poll 只接收结果");
+            if (initialized) {
+                for (int i = 0; i < 3; ++i) {
+                    wowtype_engine_record_selection_ex(a, "周知远", "zhou zhi yuan");
+                    wowtype_engine_record_selection_ex(b, "林清禾", "lin qing he");
+                }
+                int savedA = -1, savedB = -1;
+                std::thread first([&] { savedA = wowtype_engine_save_learning(a); });
+                std::thread second([&] { savedB = wowtype_engine_save_learning(b); });
+                first.join();
+                second.join();
+                check(savedA == 0 && savedB == 0, "学习事务：两个引擎同时保存都成功");
+                auto *again = wowtype_engine_new(lexicon.c_str(), nullptr);
+                check(again && wowtype_engine_start_learning(again, store.c_str()) == 0 && ready(again),
+                      "学习事务：新引擎重新读取共同事务状态");
+                if (again) {
+                    check(has(again, "zhouzhiyuan", "周知远") && has(again, "linqinghe", "林清禾"),
+                          "学习事务：并发学习的两个姓名都能在新引擎召回");
+                    for (int i = 0; i < 3; ++i) {
+                        wowtype_engine_record_selection_ex(a, "沈知予", "shen zhi yu");
+                    }
+                    bool learnedWhileIdle = false;
+                    for (int i = 0; i < 800 && !learnedWhileIdle; ++i) {
+                        wowtype_engine_poll_learning(again);
+                        learnedWhileIdle = has(again, "shenzhiyu", "沈知予");
+                        if (!learnedWhileIdle) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    check(learnedWhileIdle, "学习事务：A 不再敲键也会保存，B 纯 poll 能收到姓名");
+                    wowtype_engine_free(again);
+                }
+                check(wowtype_engine_save_learning(a) == 0 && wowtype_engine_save_learning(a) == 0,
+                      "学习事务：重复提交无新学习仍成功");
+            }
+        }
+        wowtype_engine_free(a);
+        wowtype_engine_free(b);
+        check(wowtype_engine_start_learning(nullptr, store.c_str()) == -1 &&
+                  wowtype_engine_poll_learning(nullptr) == -1 &&
+                  wowtype_engine_save_learning_async(nullptr) == -1 &&
+                  wowtype_engine_save_learning(nullptr) == -1,
+              "学习事务：空句柄在四个新入口均被拒绝");
     }
 
     wowtype_engine_free(engine);

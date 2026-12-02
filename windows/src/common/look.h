@@ -1,6 +1,6 @@
 #pragma once
 
-// 设置窗口自己的样子：主题（SettingsTheme）和强调色（SettingsAccent），只管设置窗口，输入法不读。
+// 设置窗口和 Windows 候选框的主题（SettingsTheme）、强调色（SettingsAccent）；Linux、macOS 只用于设置窗口。
 //
 // 选项、名字、颜色和 Linux 的设置界面（SETTINGS_THEMES、SETTINGS_ACCENTS）、macOS（WowtypeConfig.SettingsTheme、
 // accentPresets）一样，以 spec/config.json 为准，scripts/test-config-contract.py --windows 对照（config_dump --look）。

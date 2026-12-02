@@ -223,6 +223,12 @@ Lexicon=
 | `CandidateLayout` | `Horizontal` 横排、`Vertical` 竖排 |
 | `ArrowKeys` | 打字途中方向键做什么（#129），设置界面里叫「方向键」：`Candidates`「都用来选词」（默认），跟着候选排列，横排 `←` `→` 选词、`↑` 上一页、`↓` 展开更多候选，竖排 `↑` `↓` 选词、`←` `→` 翻页；`Caret`「左右键移动光标」，横排竖排都是 `↑` `↓` 选词（到了一页的两头接着翻页），`←` `→` 在拼音里移动光标：打的字母插在光标处，退格删光标前一个，`Home`、`End`、`Delete` 也管光标，到了两头再按什么也不做；方向键不翻页，翻页用 `PgUp` `PgDn` 和翻页键，横排也不展开面板。双拼时光标在中间，编辑区显示打的键；「译」里拼音在原文框里，没有光标 |
 | `PageSize` | 每页候选个数，3–9 |
+| `CandidateFontSize` | macOS、Windows 的候选字号，10–40，默认 `17`；Windows 也用它确定候选框的布局尺寸。Linux 上字号跟随 fcitx5 主题 |
+| `CandidateSpacing` | 仅 Windows：候选间距，0–40 DIP，默认 `8`；横排调整水平留白，竖排和展开网格同时调整相应行列留白。网格另保留基础列间隙，最终留白受可用宽度限制。DIP 是设备无关像素，会随显示缩放比例换算 |
+| `CandidateTextFontSize` | 仅 Windows：候选文字绘制字号，0–40，默认 `0` 跟随 `CandidateFontSize`；只改绘制，不改变候选框布局；每项只在自己的槽位内适配，不受同页其他候选的长度或字形高度影响 |
+| `CandidateNumberFontSize` | 仅 Windows：候选序号绘制字号，0–40，默认 `0` 自动使用 `CandidateFontSize × 0.72`；只改序号绘制，每项独立适配，不拖缩其他序号 |
+| `CandidateCornerRadius` | 仅 Windows：外框和选中高亮的圆角半径，0–24 DIP，默认 `4`；`0` 为方角，两处使用同一参数，并分别限制在各自短边的一半以内 |
+| `CandidateNumberDot` | 仅 Windows：`True`（默认）显示候选序号后的英文句点（`.`），`False` 移除句点 |
 | `VoiceSilenceTimeout` | 点按说话（点一下语音键开始说）时没声音多久自动结束，毫秒，0–60000，默认 `1500`（1.5 秒）。设置「语音」页里叫「停顿多久自动结束」，能选 1.5、3、5、10、30 秒和「不自动结束」（`0`：只有再点一下语音键才结束，`Esc` 取消）。一次最长录 2 分钟，到了照常出结果。长按说话松开就结束，不受这一项影响（#285） |
 | `Fuzzy`、`TypoCorrection`、`Traditional`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`Voice`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateFormal`、`TranslateOneShot`、`CheckUpdate`、`BetaUpdates`、`TypingStats` | `True` / `False` |
 | `ClipboardSync`、`ClipboardSyncLan`、`ClipboardSyncRelayUrl`、`ClipboardSyncDeviceName`、`ClipboardSyncPaste` | [跨设备复制粘贴](SYNC.md)：总开关（默认关）、局域网直连（默认开）、自建中转服务的地址（空着不用）、这台设备的名字（空着用主机名）、收到的也放进系统剪贴板（默认开）。配对在设置界面里做，组密钥存在 `~/.config/wowtype/sync.json`，中转服务的访问口令存在 `~/.config/wowtype/sync-relay.key`（macOS、Windows 在各自的数据目录里），都不写进 `wowtype.conf`。Windows 没有最后一项，收到的总是放进系统剪贴板 |
@@ -234,7 +240,7 @@ Lexicon=
 | `InlineSpaceSeparator` | 拼音写在输入框里时（fcitx5 开着「在程序中显示预编辑文本」，macOS、Windows 一直是）音节之间用空格（`ni hao`），不用 `'`（`ni'hao`）；候选框里照旧用 `'`。网页里的代码块（比如 ChatGPT）语法高亮会把 `'…'` 当字符串，边打边重画，可能留下半截拼音（#247），遇到时打开。默认 `False` |
 | `PickChar` | 以词定字：打拼音时 `[` 上屏光标处候选的第一个字、`]` 上屏最后一个字，默认开；翻页键设成 `[ ]` 时让给翻页 |
 | `Association` | 联想：选词、整句上屏以后给出一页常跟在后面的词（词级模型里的，加上自己用过的搭配）。按 `Tab` 进联想行，再用空格、回车、数字上屏，`Esc` 退出，也能用鼠标点；没按 `Tab` 时接着打字、数字、标点、空格、回车都照常（数字不选联想，中文后面常接着打数字）。五笔、互译、密码框里不出。默认关（0.5.0 预发布时默认开），在设置的「输入」页打开 |
-| `SettingsTheme`、`SettingsAccent` | 设置窗口自己的主题和强调色（「常规 → 设置窗口」），只管设置窗口，不管候选框，输入法不读；Linux、macOS、Windows 三端都有，选项一样，见下面的[设置窗口的主题和强调色](#设置窗口的主题和强调色) |
+| `SettingsTheme`、`SettingsAccent` | 主题和强调色（「常规 → 设置窗口」）；Linux、macOS 只管设置窗口，Windows 候选框也跟随保存后的值。三端选项一样，见下面的[设置窗口的主题和强调色](#设置窗口的主题和强调色) |
 | `TypingStats` | [打字统计](#打字统计)，默认关。关着时什么都不记、不建文件；打开以后只在本机记每天的聚合计数，不记打的内容。在设置的「统计」页打开、清除 |
 | `DeveloperMode` | [开发者模式](DEVLOG.md)，调排序用，默认关。关着时什么都不记、不建文件；打开以后把每次上屏**明文**记进数据目录的 `devlog.jsonl`：打的原始输入、光标前的上文、当时的候选、选了第几个，放弃的和上屏后马上退格的也记，密码框里的不记。在设置里打开要先确认（Linux、macOS 在「常规 → 开发者」，Windows 在「输入」页最后），那里也能导出、清空；「导出日志」不带它 |
 | `InputScheme` | 输入方案，设置界面里是「输入方案」的单选：`Quanpin` 拼音（默认）、`Shuangpin` 双拼、`Wubi86` 五笔 86。五笔要数据目录里有五笔码表 `wubi86.tsv`（安装包里带着，查找顺序和词库一样，环境变量是 `WOWTYPE_WUBI`）；没有时设置里「五笔输入」灰掉，配置文件里写了 `Wubi86` 的照全拼打，候选框上方提示没有码表。五笔怎么打见 [README 的五笔](../README.md#五笔) |
@@ -313,6 +319,9 @@ Windows 版还在第一阶段（[WINDOWS.md](WINDOWS.md)）：设置在 `%LOCALA
 和 macOS 一样只写改过的键，注释、不认识的键原样留着；也可以右键 →「打开设置文件」用记事本改。存了以后下一次按键生效。检查更新（`CheckUpdate`、`BetaUpdates`）和 macOS 一样，有新版时任务栏「中」按钮的右键菜单里多一项；打字统计（`TypingStats`）记在同一个目录的 `stats.json`，设置窗口「统计」页看（柱状图、键盘热力图）；
 语音输入（`Voice*`）和另两端一样，模型要自己放进同一个目录的 `wtlocal\`（还没有下载按钮）。
 
+Windows 另认五项候选外观设置：`CandidateSpacing`、`CandidateTextFontSize`、`CandidateNumberFontSize`、`CandidateCornerRadius`、`CandidateNumberDot`，默认依次为 `8`、`0`、`0`、`4`、`True`，范围和单位见上表。这五项只在 Windows 生效，不改变 Linux、macOS 的配置项或默认值。
+`CandidateFontSize` 仍是候选框布局的字号基准；文字字号和序号字号可以分别覆盖绘制大小，设为 `0` 恢复跟随或自动大小，不用为了改字的大小而改变框的布局。圆角同时用于外框和选中高亮，序号后的句点可以单独关闭。 候选正文、序号和备注按各自槽位独立适配；超长词、较高字形或多行候选不会再把整排候选一起缩小。若某项自身的内容或可用槽位发生变化，该项仍会在固定框内适配。
+
 ### macOS
 
 macOS 上的设置在 `~/Library/Application Support/WowType/wowtype.conf`，**键名、取值、默认值和上面一样**（只有 `EmojiKey` 的默认值不同，见下），Linux 上的文件拷过去就能用。
@@ -326,7 +335,7 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 
 现在认的项：`CandidateLayout`、`ArrowKeys`、`PageSize`、`PageKeys*`、`SelectKeys`、`PickChar`、`Association`、`Fuzzy` 和 `Fuzzy*` 各组、`TypoCorrection`、`RareExtChars`、`InlineSpaceSeparator`、
 `InputScheme`、`ShuangpinScheme`、`ShuangpinShowKeys`、`ShuangpinAbbrev`、`WubiAutoCommit`、`WubiHint`、`ShiftToggle`、`InitialMode`、`WindowMode`、`Traditional`、`PunctuationStyle`、`AutoPairPunct`、`DateTime`、`Calculator`、`EmojiSuggest`、
-`AutoSpace*`、`Lexicon`、`Toolbar`、`ClipboardHistory`、`EmojiKey`、`ToggleKey`、`TranslateModeKey`、`Voice`、`VoiceKey`、`VoiceCopy`、`Translate` 和 `Translate*` 各项、`TypingStats`、`SettingsTheme`、`SettingsAccent`，另外有一项只有 macOS 有的 `CandidateFontSize`（候选字号，10–40 磅，默认 17；Linux 上字号跟着 fcitx5 主题）。
+`AutoSpace*`、`Lexicon`、`Toolbar`、`ClipboardHistory`、`EmojiKey`、`ToggleKey`、`TranslateModeKey`、`Voice`、`VoiceKey`、`VoiceCopy`、`Translate` 和 `Translate*` 各项、`TypingStats`、`SettingsTheme`、`SettingsAccent`，另外也认 macOS、Windows 共用的 `CandidateFontSize`（候选字号，10–40 磅，默认 17；Linux 上字号跟着 fcitx5 主题）。
 `CheckUpdate`（默认 `True`）：输入法每天最多查一次 GitHub 上的最新正式版（后台，不挡打字），有新版时菜单栏的输入法菜单里多一项
 「有新版本 …，下载并安装…」，点它打开设置窗口「常规」页；设置窗口打开时也查。不弹系统通知（输入法没有开发者签名，通知要先授权，打字时弹框也打扰人）。
 「下载并安装」下载 `WowType-<版本>-macos.pkg` 和同一页的 `SHA256SUMS`，校验后交给系统的 `installer` 只装给当前用户（不要密码，和一键安装脚本一样），
@@ -407,6 +416,8 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 | `custom.tsv` | [自定义词](#自定义词)：在设置里加的词 |
 | `user.tsv` | 自动学到的新词：分几次选出来拼成的词（四个字以内，比如「霜」「频」「阁」）30 天里第二次这样拼（或者直接选它）就收进来；一次打出来的词选够 3 次（按 30 天减半的热度算）才收 |
 | `history.tsv` | 输入习惯：选过哪些词、哪些词常连着用、等第二次的候选新词、忘掉的词（Ctrl+Delete）、从候选框选过的英文原串 |
+| `learning.v1.json`（Windows） | 统一学习存储：用户词、热度、搭配、候选新词、忘词记录、英文记忆及已提交增量的去重凭据。创建后是 Windows 的权威文件；`user.tsv`、`history.tsv` 改为兼容导出 |
+| `learning.lock`、`learning.lease.00`–`63`（Windows） | 跨进程文件锁；租约文件只按需创建，最多 64 个活动学习客户端。文件存在不代表进程仍在运行，是否占用由系统锁判断；运行时不要删除 |
 | `emoji-recent.txt` | 最近用过的 emoji（表情面板里排最前） |
 | `stats.json` | [打字统计](#打字统计)（默认关，打开了才有）：每天的字数、各类字符数、活跃毫秒、每个键按下的次数、候选位置，不保存输入内容；旁边的 `stats.clear` 是清空计数 |
 | `lexicon.tsv.wcache` | 词库快照，让第二次启动更快（约 0.1 秒，快照直接映射进内存用）；删了会自动重建 |
@@ -414,6 +425,18 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 | `dicts/wanxiang/` | 可选：万象词库包（`lexicon.tsv`、许可证、来源说明），在设置里下载，见下 |
 | `wetype/nlrgpt2_nnlm.bin` | 可选：导入的微信输入法的整句增强模型（16MB），有它就先用它，不然用安装包自带的 `nnlm.bin`，见下 |
 | `words.domain.lm` | 可选：自己训的领域词级模型，和 `words.lm` 混着用，见下 |
+
+### 自动学习、常用排序与 Windows 保存
+
+自动学习默认开启。完整、精确拼音下，有效热度至少 0.5 的已确认字、词和短语统一按热度降序提前；热度按 30 天减半，因此最近常用的词更靠前，同热度保留原顺序，低于门槛的旧记录继续按普通评分。完整精确命中的手动自定义词优先。本次按热度强制提前只适用于完整精确候选；纠错、模糊、补全、简拼和只覆盖部分输入的候选继续按原有规则评分，原评分仍可包含历史偏好。只打一个声母的首选仍用原有规则，不承诺所有简拼都严格按次数排序。
+
+名字沿用保守的组词规则：在同一轮完整拼音中分段选对、组成不超过四个字的词，30 天内第二次确认后收词；原本能整词选出的候选默认选够三次有效热度收词。不会把两个输入框里分别上屏的内容拼成姓名，也不保证任意分开上屏的名字都会自动合成。立即撤销的选择会撤回对应学习；Ctrl+Delete 可忘掉学错的候选。
+
+Windows 的每个应用仍各有引擎，学习在核心的一个后台线程内合并和保存。学习事件自动唤醒它，停键约 300ms 后尝试提交，连续输入时最迟约 2 秒发起一次提交；锁竞争、磁盘故障会延迟完成并自动重试，不要求再敲一个键。后台约每秒检查其他进程已提交的学习，按键线程只接收内存结果，不再读取两个学习 TSV。不同应用对同词增加的热度相加，重复重试不会再加一次；不是简单取较大值或用整份旧快照覆盖。
+
+第一次没有 `learning.v1.json` 时，后台严格导入旧 `user.tsv`、`history.tsv`；文件缺失可视为空，损坏或无法读取则报错并重试，不覆盖旧文件。权威文件创建后，手改这两个兼容 TSV 不再反向导入：添加自定义词请使用设置里的 `custom.tsv`。权威提交成功后即使兼容导出失败，也不会重复累计已经提交的学习。不要同时用旧版和新版 Windows DLL 写同一个学习目录。
+
+新增存储只在本地数据目录中工作，不新增网络请求、服务或自启动项；普通原始 ASCII 输入不会作为中文学习记录保存，显式选中的英文候选仍按原规则记忆。存储状态有 32MiB 上限、每客户端撤销账本有界，超限或 64 个活动租约用满时明确报错并保留待提交学习。宿主立即退出、崩溃、被强杀或断电时，最后尚未完成落盘的一段仍可能丢失。
 
 **语料词频**：`scripts/make-data.sh` 用雾凇拼音和仓库里 `data/` 下的表，
 其中 `data/tatoeba-freq.tsv` 是从 Tatoeba 中文句子（CC BY 2.0 FR）统计出的词频，默认融进已有词的词频
@@ -462,6 +485,8 @@ cargo run --release -p wowtype-core --bin wowtype-lmbuild -- \
 涨的主要在训练语料那个领域。重启 fcitx5（macOS 重新登录或重启输入法）生效。
 
 想清空学到的东西：退出 fcitx5，删掉 `~/.local/share/wowtype/user.tsv` 和 `history.tsv`，再启动（自定义词不受影响）。
+
+Windows 清空学习前先关闭所有加载 WowType 的应用并退出输入服务，确认没有进程再写此目录，再删除 `%LOCALAPPDATA%\WowType\learning.v1.json`、`user.tsv` 和 `history.tsv`，重新启动应用。只删除 TSV 不会清掉权威学习状态；只删权威文件又会从旧 TSV 重新导入。运行中不要删锁或租约文件。`wowtype.conf` 和 `custom.tsv` 不在清除范围内。
 
 ### 可选词库：万象拼音
 
@@ -536,7 +561,7 @@ cargo run --release -p wowtype-core --bin wowtype-lmbuild -- \
 
 ## 设置窗口的主题和强调色
 
-设置窗口「常规」页的「设置窗口」一组（Windows 在「常规」页最后两项），只改设置窗口自己，不影响候选框，输入法不读这两项：
+设置窗口「常规」页的「设置窗口」一组（Windows 在「常规」页最后两项），三端有相同的选项。Linux、macOS 只改设置窗口自己，不影响候选框；Windows 的设置窗口会立即预览，候选框也跟随保存后的主题和强调色：
 
 - **主题**（`SettingsTheme`）：`System` 跟随系统（默认）、`Light` 浅色、`Dark` 深色。
   系统是深色、窗口却显示成浅色（或者反过来）时，固定成浅色或深色。

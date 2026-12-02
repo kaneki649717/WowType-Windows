@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "keys.h"
+#include "candidate_style.h"
 
 namespace wowtype {
 
@@ -65,6 +66,10 @@ public:
     bool horizontal() const { return is("CandidateLayout", "Horizontal"); }
     int pageSize() const { return number("PageSize"); }
     int candidateFontSize() const { return number("CandidateFontSize"); }
+    CandidateStyle candidateStyle() const {
+        return CandidateStyle{candidateFontSize(), number("CandidateTextFontSize"), number("CandidateNumberFontSize"),
+                              number("CandidateSpacing"), number("CandidateCornerRadius"), flag("CandidateNumberDot")}.normalized();
+    }
     uint32_t fuzzyGroups() const;
     uint32_t pageKeys() const;
     int selectKeys() const;

@@ -142,7 +142,7 @@ public:
     /// Shift 的按下 / 松开。这一下切了模式时返回 true。right 是右 Shift。nowMs 是单调时钟（和 clock 同一个）。
     /// 单按先不切（双击 Shift 不切换，#253）：会话叫 onTranslatePoll 排定时器，到时间没有第二下在
     /// pollTranslation 里切；之前按了别的键时在那个键里先切（mode() 变了，外壳照常更新提示）。
-    bool shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right);
+    bool shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code = 0, bool repeat = false);
     /// 别的修饰键按下了（Ctrl、Alt、Win）：这次 Shift 不算单按（等双击的那一下单按先切）。
     void otherModifierChanged();
     /// 切模式（菜单、外部命令）。

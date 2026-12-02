@@ -1,0 +1,32 @@
+数据来源：雾凇拼音 rime-ice（https://github.com/iDvel/rime-ice），许可证 GPL-3.0，见 LICENSE。
+版本：927e1cf1d3eeb9bf4be85e3f684dba4dd485b6f6（2026-11-11）
+lexicon.tsv 由 WowType 的 tools/rime2tsv.py 转换自 rime_ice.dict.yaml 及其 import_tables，
+另从 cn_dicts/41448.dict.yaml（大字表）补了词库里没有的单字读音（频次记 0.7~0.9），
+再用 tools/add_hotwords.py 合进 WowType 的热词表 data/hotwords.tsv、按 data/rime-ice-freq.tsv 修正几个常用词的词频、
+去掉 data/blocklist.tsv 里的错条目；
+english.txt 是 en_dicts/en.dict.yaml 与 en_dicts/en_ext.dict.yaml 原样拼接。
+
+语料词频：lexicon.tsv 里已有词的词频融进了 data/tatoeba-freq.tsv（scripts/make-tatoeba-freq.sh 生成），
+那是从 Tatoeba（https://tatoeba.org）的中文句子统计出的词频（2026-11-05 的导出，只数两个字以上的词），
+不含句子本身。Tatoeba 的句子许可证是 CC BY 2.0 FR（https://creativecommons.org/licenses/by/2.0/fr/），
+作者是 Tatoeba contributors，各句的作者见 tatoeba.org 上各句的页面。
+
+占位词频：rime-ice 里只有占位频次 100 的词，在 data/placeholder-freq.tsv 里出现至少 5 次的，换成了语料词频
+（tools/placeholder-freq.py）。那张表是 LCCC（thu-coai，MIT）和中文维基百科（CC BY-SA 4.0）里这些词的次数，
+不含语料本身。
+
+words.lm 是 WowType 的词级语言模型，由 wowtype-lmbuild 从下列语料统计生成，许可证 CC BY-SA 4.0：
+  LCCC（https://huggingface.co/datasets/thu-coai/lccc，清华大学 CoAI 组，MIT）
+  中文维基百科（https://zh.wikipedia.org/，CC BY-SA 4.0）
+下载地址：https://github.com/Gloridust/WowType/releases/download/lm-2026.11.09/words.lm.xz
+sha256：42cb7c4a7cededa29b1a9ff105530085529fefff96535cc051341ebd51605dbe
+
+nnlm.bin 是 WowType 的整句增强模型（字级神经语言模型，WTNN 格式，3 层 GPT-2、宽 256），
+由 WowType 的 tools/nnlm/train.py 从下列语料训练，许可证 CC BY-SA 4.0：
+  LCCC（https://huggingface.co/datasets/thu-coai/lccc，清华大学 CoAI 组，MIT）
+  中文维基百科（Hugging Face wikimedia/wikipedia 20231101.zh，https://zh.wikipedia.org/，CC BY-SA 4.0）
+许可证全文：https://creativecommons.org/licenses/by-sa/4.0/
+下载地址：https://github.com/Gloridust/WowType/releases/download/nnlm-2026.11.17/nnlm.bin.xz
+sha256（解压后）：d50289dfd10c8a4a0da49fc412bdc61a37c6f63ef1a1cbec4bdb74bf5bb7b52b
+
+各数据文件的版本（文件头的 wowtype-data 标记）和 sha256 见同一目录（安装包里是 /usr/share/wowtype）的 DATA-MANIFEST。

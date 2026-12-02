@@ -1,0 +1,8 @@
+# WowType 数据清单（tools/datamark.py manifest 生成，规则见 docs/DATA.md「数据版本标记」）
+# 名字<TAB>版本<TAB>sha256<TAB>来源
+lexicon.tsv	2026.11.11.8	6b4c739303939e43b2d9f73004c921ba14d2e2d2ba50dafdcc99d527276a5cac	rime-ice 927e1cf1d3ee (2026-11-11)
+english.txt	2026.11.11.8	b2a2871bc5840cb6bd684661b1629fa3239bb662219012e620aab2f1a76b0830	rime-ice 927e1cf1d3ee (2026-11-11)
+words.lm	2026.11.09	42cb7c4a7cededa29b1a9ff105530085529fefff96535cc051341ebd51605dbe	lm-2026.11.09（sha256 42cb7c4a7cededa29b1a9ff105530085529fefff96535cc051341ebd51605dbe），没有标记，按字节数认出
+nnlm.bin	2026.11.17.0	d50289dfd10c8a4a0da49fc412bdc61a37c6f63ef1a1cbec4bdb74bf5bb7b52b	wowtype-nnlm LCCC+zhwiki
+wubi86.tsv	2023.10.25.0	ac58b5b9e45285b2672f85662b46f20a828f53f299332d09937df1774ac1de3c	rime-wubi 152a0d3f3efe (2023-10-25)
+s2t.tsv	2026.11.14.0	47a17cd60ef5e51a70704964fb0781eea211c25e6b4728f63a5535320983a81a	OpenCC 1.4.1

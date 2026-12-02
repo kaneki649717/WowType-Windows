@@ -915,6 +915,11 @@ impl<'e> Session<'e> {
             self.trace.via = key_token(key);
             self.trace.at_ms = key.time_ms;
         }
+        if matches!(key.keysym, keysym::SHIFT_L | keysym::SHIFT_R) || key.release {
+            self.hints |= key.hints & (key_hints::NO_LEARN | key_hints::NO_TRANSLATE | key_hints::NO_AUTO_SPACE);
+        } else {
+            self.hints = key.hints;
+        }
         if let Some(handled) = self.shift_key(key) {
             return self.frame(handled);
         }
@@ -2141,7 +2146,8 @@ impl<'e> Session<'e> {
     /// 单按 Shift 循环切换：中 → 英 →（有「译」、没另设进出「译」的键、不是只翻一句时）译 → 中。
     /// 只翻一句（[`Config::translate_one_shot`]）时在「译」里单按是不翻了，回到进来前的模式。
     fn toggle_mode(&mut self) {
-        let cycle = self.config.translate_mode && !self.config.translate_key && !self.config.translate_one_shot;
+        let cycle = self.config.translate_mode && !self.config.translate_key && !self.config.translate_one_shot
+            && self.hints & key_hints::NO_TRANSLATE == 0;
         let next = match self.mode {
             Mode::Chinese => Mode::English,
             Mode::English if cycle => Mode::Translate,

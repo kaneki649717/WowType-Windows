@@ -175,6 +175,10 @@ impl Journal {
     /// 取出编号在 [start, end) 里、还没撤销的改动，新的在前。start 那条已经挤出日志时返回 None
     /// （只退一半不如不退）。
     pub fn take(&mut self, start: u64, end: u64) -> Option<Vec<Change>> {
+        self.take_with_ids(start, end).map(|changes| changes.into_iter().map(|(_, change)| change).collect())
+    }
+
+    pub fn take_with_ids(&mut self, start: u64, end: u64) -> Option<Vec<(u64, Change)>> {
         if start < self.first {
             return None;
         }
@@ -182,7 +186,7 @@ impl Journal {
         let mut out = Vec::new();
         for seq in (start..end).rev() {
             if let Some(change) = self.changes[(seq - self.first) as usize].take() {
-                out.push(change);
+                out.push((seq, change));
             }
         }
         Some(out)

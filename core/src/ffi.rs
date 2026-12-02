@@ -468,6 +468,81 @@ pub unsafe extern "C" fn wowtype_engine_save_wait(
     }
 }
 
+/// 启动统一学习存储（1.22）：这里只配置内存并启动线程，目录与学习文件由后台读取。
+/// 返回 0 已启动，-1 参数或线程启动失败；异步初始化错误由 poll_learning 报告。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_start_learning(
+    engine: *mut WowtypeEngineHandle,
+    data_dir: *const c_char,
+) -> c_int {
+    let Some(handle) = (unsafe { engine.as_ref() }) else {
+        set_last_error("engine is null");
+        return -1;
+    };
+    let Some(data_dir) = (unsafe { cstr_to_str(data_dir) }).filter(|p| !p.is_empty()) else {
+        set_last_error("data_dir is null, empty or not utf8");
+        return -1;
+    };
+    match handle.engine.start_learning_store(data_dir) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+    }
+}
+
+/// 请求后台保存统一学习数据（1.22）：仅提交内存任务，不等待文件、跨进程锁或线程完成。
+/// 返回 0 已提交，-1 未启动或提交失败；后台错误由 poll_learning 报告。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_save_learning_async(engine: *mut WowtypeEngineHandle) -> c_int {
+    let Some(handle) = (unsafe { engine.as_ref() }) else {
+        set_last_error("engine is null");
+        return -1;
+    };
+    match handle.engine.save_learning_async() {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+    }
+}
+
+/// 取统一学习存储的完成结果（1.22）：只在内存应用后台快照，绝不读写文件。
+/// 返回 1 已应用更新，0 暂无更新，-1 后台错误（见 wowtype_last_error）。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_poll_learning(engine: *mut WowtypeEngineHandle) -> c_int {
+    let Some(handle) = (unsafe { engine.as_ref() }) else {
+        set_last_error("engine is null");
+        return -1;
+    };
+    match handle.engine.poll_learning() {
+        Ok(applied) => i32::from(applied),
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+    }
+}
+
+/// 同步等统一学习数据保存完成并应用结果（1.22），只给工具或其他非按键线程使用。
+/// 返回 0 成功，-1 未启动或保存失败；不应在 TSF 按键回调或宿主引擎锁内调用。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_save_learning(engine: *mut WowtypeEngineHandle) -> c_int {
+    let Some(handle) = (unsafe { engine.as_ref() }) else {
+        set_last_error("engine is null");
+        return -1;
+    };
+    match handle.engine.save_learning() {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+    }
+}
+
 /// 读回用户输入习惯，返回条数，-1 表示出错（文件不存在也是 -1）。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_load_history(
@@ -1245,7 +1320,7 @@ pub extern "C" fn wowtype_abi_version() -> c_int {
 
 /// C 接口版本，和 `wowtype_core.h` 里的 `WOWTYPE_ABI_VERSION_*` 一致（测试会比对）。
 pub const ABI_VERSION_MAJOR: c_int = 1;
-pub const ABI_VERSION_MINOR: c_int = 20;
+pub const ABI_VERSION_MINOR: c_int = 22;
 
 /// WowType 版本号字符串。
 #[no_mangle]
@@ -1302,7 +1377,25 @@ mod tests {
         };
         assert_eq!(read("WOWTYPE_ABI_VERSION_MAJOR"), ABI_VERSION_MAJOR);
         assert_eq!(read("WOWTYPE_ABI_VERSION_MINOR"), ABI_VERSION_MINOR);
-        assert_eq!(wowtype_abi_version(), 1020);
+        assert_eq!(wowtype_abi_version(), 1022);
+    }
+
+    #[test]
+    fn learning_storage_rejects_null_handles_and_invalid_directories() {
+        assert_eq!(unsafe { wowtype_engine_start_learning(ptr::null_mut(), ptr::null()) }, -1);
+        assert_eq!(unsafe { wowtype_engine_save_learning_async(ptr::null_mut()) }, -1);
+        assert_eq!(unsafe { wowtype_engine_poll_learning(ptr::null_mut()) }, -1);
+        assert_eq!(unsafe { wowtype_engine_save_learning(ptr::null_mut()) }, -1);
+
+        let lexicon = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/data/demo_lexicon.tsv")).unwrap();
+        let engine = unsafe { wowtype_engine_new(lexicon.as_ptr(), ptr::null()) };
+        assert!(!engine.is_null());
+        let empty = CString::new("").unwrap();
+        let not_utf8 = [0xffu8, 0];
+        assert_eq!(unsafe { wowtype_engine_start_learning(engine, ptr::null()) }, -1);
+        assert_eq!(unsafe { wowtype_engine_start_learning(engine, empty.as_ptr()) }, -1);
+        assert_eq!(unsafe { wowtype_engine_start_learning(engine, not_utf8.as_ptr().cast()) }, -1);
+        unsafe { wowtype_engine_free(engine) };
     }
 
     #[test]

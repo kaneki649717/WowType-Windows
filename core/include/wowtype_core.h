@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 22
 
 #ifdef __cplusplus
 extern "C" {
@@ -192,6 +192,20 @@ int wowtype_engine_save_history_async(WowtypeEngineHandle *engine, const char *p
  * 进程退出、外壳析构、换词库（新引擎要读这些文件）前调一次 -1；wowtype_engine_free 也会先写完再释放。 */
 int wowtype_engine_save_wait(WowtypeEngineHandle *engine, int timeout_ms);
 
+/* 统一学习存储（1.22）：data_dir 是非空 UTF-8 数据目录。这里只配置内存并启动核心线程，
+ * 打开目录、读文件和跨进程锁都在后台。返回 0 已启动，-1 参数或线程启动失败；
+ * 后台初始化错误由 poll_learning 报告。线程启动失败不会退回调用线程写盘。 */
+int32_t wowtype_engine_start_learning(WowtypeEngineHandle *engine, const char *data_dir);
+/* 只提交内存中的学习增量并通知后台，不等磁盘或跨进程锁。返回 0 已提交，-1 未启动或提交失败。
+ * 学习日志（包括撤销、忘词）自己也会通知同一个线程；外壳不用另起学习保存线程。 */
+int32_t wowtype_engine_save_learning_async(WowtypeEngineHandle *engine);
+/* 只在内存应用后台完成的快照与本进程未确认的增量，不读写文件。
+ * 返回 1 已应用更新、0 暂无更新、-1 后台错误（原因在 wowtype_last_error）。 */
+int32_t wowtype_engine_poll_learning(WowtypeEngineHandle *engine);
+/* 请求统一保存、等待核心后台完成并应用结果，返回 0 成功、-1 未启动或保存失败。
+ * 只给工具或其他非按键线程用，不得在 TSF 按键回调或宿主引擎锁内调用。 */
+int32_t wowtype_engine_save_learning(WowtypeEngineHandle *engine);
+
 /* 输入拼音串；失败返回 NULL。 */
 WowtypeCandidates *wowtype_engine_input(WowtypeEngineHandle *engine, const char *input);
 
@@ -285,6 +299,7 @@ enum {
 
 /* model_dir 为 NULL/空串时用 ~/.local/share/wowtype/wtlocal。
  * 核心不带 voice 特性编译时返回 NULL（其余函数接受 NULL，什么也不做）。 */
+int wowtype_voice_validate_model(const char *model_dir);
 WowtypeVoice *wowtype_voice_new(const char *model_dir);
 void wowtype_voice_free(WowtypeVoice *voice);
 void wowtype_voice_key_down(WowtypeVoice *voice);

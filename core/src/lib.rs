@@ -18,6 +18,7 @@ pub mod ffi;
 pub mod fsutil;
 pub mod graph;
 pub mod learn;
+pub mod learning_store;
 pub mod lexicon;
 mod lexstore;
 pub mod llama;
@@ -245,6 +246,7 @@ pub struct Engine {
     user_english: RwLock<HashMap<String, learn::EnglishWord>>,
     /// 最近的学习改动（[`Engine::undo_learning`] 用）。
     journal: Mutex<learn::Journal>,
+    learning: learning_store::LearningStore,
     /// 后台存盘（[`Engine::save_user_dict_async`]）。引擎释放时先写完。
     saver: saver::Saver,
 }
@@ -272,6 +274,7 @@ impl Engine {
             forgotten: RwLock::new(HashMap::new()),
             user_english: RwLock::new(HashMap::new()),
             journal: Mutex::new(learn::Journal::default()),
+            learning: learning_store::LearningStore::default(),
             saver: saver::Saver::default(),
         }
     }
@@ -338,6 +341,7 @@ impl Engine {
     /// 带时间戳的 [`Engine::record_selection_with_pinyin`]。
     pub fn record_selection_with_pinyin_at(&self, word: &str, pinyin: Option<&str>, at_ms: u64) {
         let word = &self.lexicon_form(word);
+        let mark = self.learn_mark();
         let heat = self.record_selection_at(word, at_ms);
         if !self.config.auto_learn || word.is_empty() {
             return;
@@ -346,6 +350,10 @@ impl Engine {
             return;
         };
         let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let stored_pinyin = if self.config.shuangpin && !pinyin.trim().contains(' ') {
+            crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, pinyin.trim())
+        } else { pinyin.to_string() };
+        self.learning.pinyin(mark, word, &stored_pinyin, threshold, false, at_ms);
         if reached(heat, threshold) {
             self.add_learned_word(word, pinyin, heat);
         } else if self.take_new_word(word, at_ms) {
@@ -396,12 +404,17 @@ impl Engine {
             self.record_selection_with_pinyin_at(word, Some(pinyin), at_ms);
             return;
         }
+        let mark = self.learn_mark();
         let heat = self.record_selection_at(word, at_ms);
         if !self.config.auto_learn || word.is_empty() || pinyin.trim().is_empty() {
             return;
         }
         // 收的时候至少给到「选够次数」那一档的频次，下次一打就排前面
         let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let stored_pinyin = if self.config.shuangpin && !pinyin.trim().contains(' ') {
+            crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, pinyin.trim())
+        } else { pinyin.to_string() };
+        self.learning.pinyin(mark, word, &stored_pinyin, threshold, true, at_ms);
         if self.lexicon.entry(word).is_some()
             || reached(heat, threshold)
             || self.take_new_word(word, at_ms)
@@ -560,6 +573,8 @@ impl Engine {
     fn journal(&self, changes: Vec<learn::Change>) {
         if let Ok(mut journal) = self.journal.lock() {
             for change in changes {
+                let mark = journal.mark();
+                self.learning.change(mark, change.clone(), f64::from(self.config.auto_learn_threshold.max(1)));
                 journal.push(change);
             }
         }
@@ -575,12 +590,29 @@ impl Engine {
     /// 不重算：学的时候记下了改之前的值。start 已经挤出日志（隔了上千条改动）时什么也不做。
     /// 返回是不是真的退了什么。
     pub fn undo_learning(&self, start: u64, end: u64) -> bool {
-        let Some(changes) = self.journal.lock().ok().and_then(|mut j| j.take(start, end)) else {
+        let Some(changes) = self.journal.lock().ok().and_then(|mut j| j.take_with_ids(start, end)) else {
             return false;
         };
+        let transactional = self.learning.enabled();
         let mut undone = false;
-        for change in changes {
-            undone |= self.revert(change);
+        for (mark, change) in changes {
+            if transactional {
+                let recorded = self.learning.undo(mark);
+                undone |= self.revert(change) || recorded;
+            } else {
+                undone |= self.revert(change);
+            }
+        }
+        if transactional && undone {
+            match self.learning.preview() {
+                Ok(Some(snapshot)) => {
+                    if let Err(error) = self.apply_learning_snapshot(snapshot) {
+                        self.learning.report_error(format!("撤销学习内存刷新失败：{error:#}"));
+                    }
+                }
+                Ok(None) => {},
+                Err(error) => self.learning.report_error(format!("撤销学习内存重放失败：{error:#}")),
+            }
         }
         undone
     }
@@ -702,6 +734,49 @@ impl Engine {
     /// 学到的搭配数。
     pub fn pair_count(&self) -> usize {
         self.pairs.read().map(|p| p.len()).unwrap_or(0)
+    }
+
+    pub fn start_learning_store<P: AsRef<std::path::Path>>(&self, directory: P) -> Result<()> {
+        self.learning.start(directory.as_ref())
+    }
+
+    pub fn save_learning_async(&self) -> Result<()> {
+        self.learning.submit()
+    }
+
+    pub fn save_learning(&self) -> Result<()> {
+        self.learning.wait()?;
+        self.poll_learning()?;
+        Ok(())
+    }
+
+    pub fn poll_learning(&self) -> Result<bool> {
+        let update = self.learning.poll();
+        let applied = update.snapshot.is_some();
+        if let Some(snapshot) = update.snapshot { self.apply_learning_snapshot(snapshot)?; }
+        if let Some(error) = update.error { anyhow::bail!(error); }
+        Ok(applied)
+    }
+
+    fn apply_learning_snapshot(&self, snapshot: learning_store::Snapshot) -> Result<()> {
+        let words = snapshot.user.iter().map(|(word, entry)|
+            (entry.pinyin.clone(), word.clone(), entry.frequency)).collect::<Vec<_>>();
+        let mut history = self.history.write().map_err(|_| anyhow::anyhow!("history lock poisoned"))?;
+        let mut pairs = self.pairs.write().map_err(|_| anyhow::anyhow!("pairs lock poisoned"))?;
+        let mut new_words = self.new_words.write().map_err(|_| anyhow::anyhow!("new words lock poisoned"))?;
+        let mut forgotten = self.forgotten.write().map_err(|_| anyhow::anyhow!("forgotten lock poisoned"))?;
+        let mut english = self.user_english.write().map_err(|_| anyhow::anyhow!("english lock poisoned"))?;
+        self.lexicon.replace_user_words(&words)?;
+        *history = snapshot.words.into_iter().collect();
+        let mut replacement_pairs = UserPairs::default();
+        for ((previous, current), entry) in snapshot.pairs {
+            replacement_pairs.set(&previous, &current, Some(entry));
+        }
+        *pairs = replacement_pairs;
+        *new_words = snapshot.new_words.into_iter().collect();
+        *forgotten = snapshot.forgotten.into_iter().collect();
+        *english = snapshot.english.into_iter().collect();
+        Ok(())
     }
 
     /// 把用户输入习惯（词的热度、词搭配、候选新词、用户英文原串）存到 TSV。
@@ -1072,8 +1147,10 @@ impl Engine {
 
     /// 添加用户词（拼音可以是 ni hao / nihao / xi'an）。
     pub fn add_user_word(&self, pinyin: &str, word: &str, freq: f64) -> Result<()> {
+        self.lexicon.add(pinyin, word, freq)?;
         self.unforget(word);
-        self.lexicon.add(pinyin, word, freq)
+        self.learning.put_user(pinyin, word, freq);
+        Ok(())
     }
 
     /// 特意加进来的词（设置里加、导入）不再算忘掉的。忘掉以后又选了的不用这个：热度的时间比忘掉的晚，
@@ -1113,7 +1190,9 @@ impl Engine {
 
     /// 删除用户词，返回是否删掉了。
     pub fn remove_user_word(&self, word: &str) -> bool {
-        self.lexicon.remove(word)
+        let removed = self.lexicon.remove(word);
+        self.learning.remove_user(word);
+        removed
     }
 
     /// 忘掉学过的一个词（候选框里 Ctrl+Delete）：用户词库里的这个词、它的选词热度、
@@ -1141,9 +1220,11 @@ impl Engine {
             forgot |= pairs.remove_word(word) > 0;
         }
         // 记下忘掉的时间（这个进程里本来没学过也记：别的应用进程可能学过，合并时按它去掉），跟输入习惯一起存
+        let forgotten_at = now_ms();
         if let Ok(mut forgotten) = self.forgotten.write() {
-            forgotten.insert(word.to_string(), now_ms());
+            forgotten.insert(word.to_string(), forgotten_at);
         }
+        self.learning.forget(word, forgotten_at);
         // 下一次上屏别再拿刚忘掉的词接搭配
         if let Ok(mut last) = self.last_word.write() {
             if *last == word {
@@ -2291,6 +2372,19 @@ impl Engine {
             mid_sentence,
         };
         let mut paths = beam_search(graph, lexicon, &lm, &self.config.beam);
+        for personal in self.personal_exact_paths(graph, &lm, at_ms) {
+            if let Some(existing) = paths.iter_mut().find(|p| p.text == personal.text) {
+                let exact = existing.typos == 0
+                    && existing.completion == 0
+                    && !existing.jianpin
+                    && existing.coverage >= 1.0;
+                if !exact || personal.score > existing.score {
+                    *existing = personal;
+                }
+            } else {
+                paths.push(personal);
+            }
+        }
         drop(pairs);
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -2316,6 +2410,33 @@ impl Engine {
             .zip(nnlm)
             .map(|(path, nnlm)| self.make_candidate(path, best_score, at_ms, nnlm))
             .collect();
+        if fuzzy {
+            let mut exact_words: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+            for candidate in &mut candidates {
+                if f64::from(candidate.features.history_use_count) < learn::MIN_PICK_HEAT
+                    && !self.lexicon.is_custom(&candidate.text)
+                {
+                    continue;
+                }
+                candidate.features.fuzzy = candidate.words.iter().filter(|w| w.known).any(|word| {
+                    let exact = exact_words.entry(word.pinyin.clone()).or_insert_with(|| {
+                        let Ok(keys) = crate::lexicon::parse_pinyin_keys(&word.pinyin) else {
+                            return std::collections::HashSet::new();
+                        };
+                        let query: Vec<SyllableQuery> = keys
+                            .iter()
+                            .map(|key| SyllableQuery::Full { id: key.id, erhua: key.erhua })
+                            .collect();
+                        let mut words = std::collections::HashSet::new();
+                        self.lexicon.visit(&query, false, &mut |text, _| {
+                            words.insert(text.to_string());
+                        });
+                        words
+                    });
+                    !exact.contains(&word.text)
+                });
+            }
+        }
         typed_reading_first(&mut candidates, &as_typed);
 
         let mut deduped = dedupe_by_text(candidates);
@@ -2325,8 +2446,80 @@ impl Engine {
                 .then_with(|| a.text.cmp(&b.text))
         });
         let mut deduped = exact_syllable_first(deduped);
+        promote_picked(&mut deduped);
+        self.promote_custom(&mut deduped);
         deduped.truncate(self.config.max_candidates.max(1));
         Ok(deduped)
+    }
+
+    fn personal_exact_paths(
+        &self,
+        graph: &SyllableGraph,
+        lm: &dyn LanguageModel,
+        at_ms: u64,
+    ) -> Vec<BeamPath> {
+        fn visit(
+            graph: &SyllableGraph,
+            lexicon: &dyn Lexicon,
+            pos: usize,
+            query: &mut Vec<SyllableQuery>,
+            on_entry: &mut dyn FnMut(&[SyllableQuery], &str, f64),
+        ) {
+            for edge in graph.edges_from(pos) {
+                if edge.typo || edge.completion > 0 || !matches!(edge.kind, EdgeKind::Full { .. }) {
+                    continue;
+                }
+                query.push(edge.query());
+                if edge.end == graph.len() {
+                    lexicon.visit(query, false, &mut |word, freq| on_entry(query, word, freq));
+                } else if lexicon.has_longer(query) {
+                    visit(graph, lexicon, edge.end, query, on_entry);
+                }
+                query.pop();
+            }
+        }
+
+        let total_freq = self.lexicon.total_freq();
+        let mut paths = Vec::new();
+        visit(graph, self.lexicon.as_ref(), 0, &mut Vec::new(), &mut |query, word, freq| {
+            if (crate::lexicon::is_ext_char(word) && !self.config.beam.rare_ext_chars)
+                || (self.history_heat(word, at_ms) < learn::MIN_PICK_HEAT
+                    && !self.lexicon.contains(word)
+                    && !self.lexicon.is_custom(word))
+            {
+                return;
+            }
+            let pinyin = query.iter().map(|q| q.display()).collect::<Vec<_>>().join(" ");
+            let lexical_cost = crate::lexicon::freq_cost(freq, total_freq);
+            let lm_score = lm.score(None, word);
+            paths.push(BeamPath {
+                text: word.to_string(),
+                pinyin: pinyin.clone(),
+                words: vec![BeamWord {
+                    text: word.to_string(),
+                    pinyin,
+                    freq,
+                    known: true,
+                    syllable_count: query.len(),
+                    jianpin: false,
+                    abbrev: 0,
+                    ends_abbrev: false,
+                    typos: 0,
+                    swaps: 0,
+                    completion: 0,
+                    start: 0,
+                    end: graph.len(),
+                }],
+                score: -lexical_cost + self.config.beam.lm_weight * lm_score,
+                lm_score,
+                lexical_cost,
+                coverage: 1.0,
+                jianpin: false,
+                typos: 0,
+                completion: 0,
+            });
+        });
+        paths
     }
 
     /// 每条路径的神经语言模型特征：log P(整句 | 光标前的文本) 减去这批里最好的那条，≤ 0。
@@ -3029,11 +3222,18 @@ fn fewest_exact_syllables(candidates: &[Candidate]) -> Option<usize> {
 impl Engine {
     fn promote_custom(&self, candidates: &mut [Candidate]) {
         let custom = |c: &Candidate| {
-            c.words.len() == 1 && c.features.typo_count == 0.0 && self.lexicon.is_custom(&c.text)
+            c.words.len() == 1
+                && c.features.coverage_score >= 1.0
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && c.features.full_jianpin == 0.0
+                && !c.features.fuzzy
+                && self.lexicon.is_custom(&c.text)
         };
         if candidates.iter().any(custom) {
             // 稳定排序：自定义词之间、其余候选之间都保持原来的顺序
             candidates.sort_by_key(|c| !custom(c));
+            make_scores_monotonic(candidates);
         }
     }
 }
@@ -3083,11 +3283,11 @@ const SINGLE_INITIAL_TOP: &[(&str, &str)] = &[
     ("zh", "这"),
 ];
 
-/// 输入只是一个声母时，把 [`SINGLE_INITIAL_TOP`] 里的字挪到第一个（在选过最多的字前面；
-/// 自定义词、自定义编码之后还会排到它前面）。候选里没有这个字就不动。
+/// 输入只是一个声母时，把 [`SINGLE_INITIAL_TOP`] 里的字挪到第一个；
+/// 完整匹配的自定义编码之后还会排到它前面。候选里没有这个字就不动。
 ///
-/// 第一个已经是常选的字（[`promote_picked`] 按 [`strongly_picked`] 提上来的，比如这几天一直在打「赖」）
-/// 时不动：首选跟着用户最近的习惯变，不再死钉着「了」（#156）。
+/// 单声母简拼保留保守门槛：最近常选的单字热度达到 [`STRONG_PICK_HEAT`]、且至少是默认字的两倍，
+/// 才替换默认首选。完整精确拼音由 [`promote_picked`] 直接按热度排，不受这个门槛影响。
 fn pin_single_initial(input: &str, candidates: &mut Vec<Candidate>) {
     let Some(&(_, top)) = SINGLE_INITIAL_TOP.iter().find(|(key, _)| *key == input) else {
         return;
@@ -3119,86 +3319,36 @@ fn pin_single_initial(input: &str, candidates: &mut Vec<Candidate>) {
     }
 }
 
-/// 用户上次给这串输入选过的候选往前放（微信输入法的 FirstUserCandidateRanker /
-/// SingleUserWordCanbeSecond）。
-///
-/// - 词和整句：选得最多的那个放第一（第一个候选被选得更多时不动）。
-/// - 单字：第一个候选一般不动——偶尔选一次生僻字，不该让它以后一直顶掉这个音节最常用的字；
-///   选过的字按热度从第二位起排（#161：找过一次的字下次就在第一页，不只提选得最多的那一个），
-///   最多 [`PICKED_CHARS_MAX`] 个，免得几次手滑把常用字挤到第二页。
-///   但最近常选的字（[`strongly_picked`]：选了好几次、比第一个选得多得多）排第一，首选跟着习惯变（#156）；
-///   热度按 30 天半衰，不再选了就慢慢退回去，又选回原来的字时更快。
-///   两样都有时（xian 选过「西安」也选过「先」）词照样放第一，字跟在后面。
-///
-/// 只看「这个候选本身被选过」（不算末词命中），而且要精确匹配（不是纠错、补全出来的）。
-/// 热度（`history_use_count`，衰减过的）不到 [`learn::MIN_PICK_HEAT`] 的不算：
-/// 误选一次的词一个月以后就不再一直顶在前面。
+/// 完整精确读音下，候选本身的选用热度越高越靠前；字、词和整句按同一规则排。
+/// 热度相同保持原顺序；不靠末词命中、纠错、补全、简拼或模糊音提前。
+/// 热度按 30 天半衰期衰减，低于 [`learn::MIN_PICK_HEAT`] 后回到普通排序。
 fn promote_picked(candidates: &mut Vec<Candidate>) {
-    let single = |c: &Candidate| c.text.chars().count() <= 1;
-    let heat = |c: &Candidate| c.features.history_use_count;
-    let mut changed = false;
-    // 词和整句：选得最多的放第一（一样多时取靠前的）
-    let best_word = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !single(c) && is_picked(c))
-        .max_by(|a, b| heat(a.1).total_cmp(&heat(b.1)).then_with(|| b.0.cmp(&a.0)))
-        .map(|(i, _)| i);
-    if let Some(best) = best_word.filter(|&i| i > 0) {
-        // 第一个候选被选得更多（比如常选的单字），就不动它
-        if heat(&candidates[0]) < heat(&candidates[best]) {
-            let c = candidates.remove(best);
-            candidates.insert(0, c);
-            changed = true;
-        }
+    if !candidates.iter().any(is_picked) {
+        return;
     }
-    // 单字：第一个候选之后，按热度排选过的字，最多 PICKED_CHARS_MAX 个
-    let mut picked: Vec<usize> = (1..candidates.len())
-        .filter(|&i| single(&candidates[i]) && is_picked(&candidates[i]))
-        .collect();
-    // 稳定排序：热度一样时保持原来（按词频）的先后
-    picked.sort_by(|&a, &b| heat(&candidates[b]).total_cmp(&heat(&candidates[a])));
-    picked.truncate(PICKED_CHARS_MAX);
-    if !picked.is_empty() {
-        let moved: Vec<Candidate> = picked.iter().map(|&i| candidates[i].clone()).collect();
-        let mut rest = Vec::with_capacity(candidates.len());
-        for (i, c) in std::mem::take(candidates).into_iter().enumerate() {
-            if !picked.contains(&i) {
-                rest.push(c);
-            }
-        }
-        let first_strong = rest.first().is_some_and(|first| strongly_picked(&moved[0], first));
-        let at = if first_strong { 0 } else { rest.len().min(1) };
-        rest.splice(at..at, moved);
-        *candidates = rest;
-        changed = true;
-    }
-    if changed {
-        make_scores_monotonic(candidates);
-    }
+    candidates.sort_by(|a, b| match (is_picked(a), is_picked(b)) {
+        (true, true) => b.features.history_use_count.total_cmp(&a.features.history_use_count),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    });
+    make_scores_monotonic(candidates);
 }
 
-/// [`promote_picked`]：选过的单字最多提前几个。
-const PICKED_CHARS_MAX: usize = 3;
-
-/// 一个字选了这么多次（衰减过的热度）以后，才可能顶掉第一个候选（[`strongly_picked`]）。
-/// 选个三五次只排第二（#161 找过的字在第一页就行）；连着打一阵子（礼单上全是「赖」）才换首选（#156）。
+/// 单声母简拼的保守首选策略：热度至少 6，且至少是默认首选的两倍才替换它。
+/// 完整精确拼音不使用这个门槛。
 const STRONG_PICK_HEAT: f32 = 6.0;
 
-/// `picked` 是最近常选的字，该排到 `first` 前面：热度到 [`STRONG_PICK_HEAT`]，而且是 `first` 的两倍以上
-/// （`first` 自己也常选时就不换，免得两个字来回跳）。误选一两次不算。
-fn strongly_picked(picked: &Candidate, first: &Candidate) -> bool {
-    let heat = picked.features.history_use_count;
-    is_picked(picked) && heat >= STRONG_PICK_HEAT && heat >= 2.0 * first.features.history_use_count.max(0.5)
-}
-
-/// 这个候选本身被精确选过（不是靠末词命中、纠错或补全出来的），而且热度够
-/// [`learn::MIN_PICK_HEAT`]（误选一次、过了一个月就不算）。
+/// 这个候选本身被完整精确选过，而且衰减后的热度仍够 [`learn::MIN_PICK_HEAT`]。
 fn is_picked(c: &Candidate) -> bool {
     f64::from(c.features.history_use_count) >= learn::MIN_PICK_HEAT
+        && c.features.coverage_score >= 1.0
         && c.features.typo_count == 0.0
         && c.features.prefix_completion == 0.0
         && c.features.full_jianpin == 0.0
+        && !c.features.fuzzy
+        && !c.words.is_empty()
+        && c.words.iter().all(|w| w.known)
 }
 
 /// 分数改成单调递减，后面再按分数重排（繁体转换）顺序也不变。
@@ -3777,7 +3927,7 @@ mod tests {
     }
 
     #[test]
-    fn all_picked_chars_follow_the_first_candidate() {
+    fn picked_chars_rank_by_heat_before_unused_candidates() {
         let e = engine(concat!(
             "ma\t吗\t100000\n",
             "ma\t麻\t50000\n",
@@ -3801,13 +3951,13 @@ mod tests {
         let texts: Vec<&str> = after.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(
             &texts[..4],
-            &["吗", "骂", "妈", "马"],
-            "选过的字按次数排在第一个候选后面: {texts:?}"
+            &["骂", "妈", "马", "吗"],
+            "完整拼音下选过的字统一按热度靠前: {texts:?}"
         );
     }
 
     #[test]
-    fn picked_chars_are_capped_and_decay() {
+    fn picked_chars_have_no_count_cap_and_still_decay() {
         let e = engine(concat!(
             "ma\t吗\t100000\n",
             "ma\t麻\t50000\n",
@@ -3819,8 +3969,8 @@ mod tests {
             "ma\t玛\t1\n",
         ));
         let day = 24 * 3600 * 1000;
-        // 五个生僻字各选几次：只提热度最高的三个，常用的「麻」「嘛」不被挤到后面
-        for (i, (ch, n)) in [("骂", 5), ("马", 4), ("妈", 3), ("蚂", 2), ("玛", 2)]
+        // 五个生僻字都按热度靠前，不再只提三个
+        for (i, (ch, n)) in [("骂", 6), ("马", 5), ("妈", 4), ("蚂", 3), ("玛", 2)]
             .into_iter()
             .enumerate()
         {
@@ -3829,19 +3979,19 @@ mod tests {
             }
         }
         let texts: Vec<String> = e.input_at("ma", 100).into_iter().map(|c| c.text).collect();
-        assert_eq!(&texts[..6], &["吗", "骂", "马", "妈", "麻", "嘛"], "{texts:?}");
+        assert_eq!(&texts[..8], &["骂", "马", "妈", "蚂", "玛", "吗", "麻", "嘛"], "{texts:?}");
         // 误选一次的字：一个半月以后热度不到半次，不再提前
         let e = engine("ma\t吗\t100000\nma\t麻\t50000\nma\t嘛\t40000\nma\t骂\t1\n");
         e.record_selection_at("骂", 0);
         let texts: Vec<String> = e.input_at("ma", day).into_iter().map(|c| c.text).collect();
-        assert_eq!(texts[1], "骂", "刚选过的提前: {texts:?}");
+        assert_eq!(texts[0], "骂", "完整拼音下刚确认的候选提前: {texts:?}");
         let texts: Vec<String> = e.input_at("ma", 45 * day).into_iter().map(|c| c.text).collect();
         assert_eq!(&texts[..3], &["吗", "麻", "嘛"], "一个半月以后回到原位: {texts:?}");
     }
 
     #[test]
-    fn picked_word_still_first_when_a_char_is_picked_more() {
-        // 「先」最常用，选过的「鲜」（选得比「西安」多）排第二，选过的词「西安」照样排第一
+    fn picked_chars_and_words_share_the_same_heat_order() {
+        // 「鲜」比「西安」选得多：完整精确读音下单字、词不再分桶
         let e = engine("xian\t先\t100000\nxian\t线\t50000\nxi an\t西安\t500\nxian\t鲜\t1\n");
         for t in 0..3 {
             e.record_selection_at("鲜", t);
@@ -3849,7 +3999,115 @@ mod tests {
         e.record_selection_at("西安", 10);
         e.record_selection_at("西安", 11);
         let texts: Vec<String> = e.input_at("xian", 100).into_iter().map(|c| c.text).collect();
-        assert_eq!(&texts[..3], &["西安", "鲜", "先"], "{texts:?}");
+        assert_eq!(&texts[..3], &["鲜", "西安", "先"], "{texts:?}");
+    }
+
+    #[test]
+    fn picked_heat_ties_preserve_the_existing_order() {
+        let mut word = ranked("西安", "xi an", 0.0, 4);
+        word.features.history_use_count = 2.0;
+        let mut single = ranked("鲜", "xian", 0.0, 4);
+        single.features.history_use_count = 2.0;
+        let mut phrase = ranked("西岸", "xi an", 0.0, 4);
+        phrase.features.history_use_count = 2.0;
+        phrase.words = vec![ranked("西", "xi", 0.0, 2).words.remove(0), ranked("岸", "an", 0.0, 2).words.remove(0)];
+        let mut list = vec![ranked("先", "xian", 0.0, 4), word, single, phrase];
+        promote_picked(&mut list);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["西安", "鲜", "西岸", "先"]);
+        assert!(list.windows(2).all(|w| w[0].score > w[1].score));
+    }
+
+    #[test]
+    fn learned_corrections_completions_and_partial_readings_are_not_promoted() {
+        let mut exact = ranked("刘宇", "liu yu", 0.0, 5);
+        exact.features.history_use_count = 1.0;
+        let mut typo = ranked("牛雨", "niu yu", 1.0, 5);
+        typo.features.history_use_count = 100.0;
+        let mut completion = ranked("刘源", "liu yuan", 0.0, 5);
+        completion.features.history_use_count = 100.0;
+        completion.features.prefix_completion = 2.0;
+        let mut abbrev = ranked("李宇", "l yu", 0.0, 3);
+        abbrev.features.history_use_count = 100.0;
+        abbrev.features.full_jianpin = 1.0;
+        let mut fuzzy = ranked("牛宇", "liu yu", 0.0, 5);
+        fuzzy.features.history_use_count = 100.0;
+        fuzzy.features.fuzzy = true;
+        let mut partial = ranked("刘", "liu", 0.0, 3);
+        partial.features.history_use_count = 100.0;
+        partial.features.coverage_score = 0.5;
+        let mut list = vec![typo, completion, abbrev, fuzzy, partial, exact];
+        promote_picked(&mut list);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["刘宇", "牛雨", "刘源", "李宇", "牛宇", "刘"]);
+    }
+
+    #[test]
+    fn exact_learned_candidates_survive_beam_and_candidate_limits() {
+        let e = engine("lai\t来\t100000000\nlai\t赖\t1\n").with_config(EngineConfig {
+            beam: BeamConfig {
+                beam_size: 1,
+                max_expansions_per_state: 1,
+                ..BeamConfig::default()
+            },
+            max_candidates: 1,
+            prefix_candidates: 0,
+            ..EngineConfig::default()
+        });
+        e.record_selection_at("赖", 1);
+        assert_eq!(e.input_at("lai", 2)[0].text, "赖");
+
+        let e = engine("liu yu\t刘宇\t100000000\nliu\t刘\t100000\nyu\t宇\t100000\n")
+            .with_config(EngineConfig {
+                beam: BeamConfig {
+                    beam_size: 1,
+                    max_expansions_per_state: 1,
+                    ..BeamConfig::default()
+                },
+                max_candidates: 1,
+                prefix_candidates: 0,
+                ..EngineConfig::default()
+            });
+        e.add_user_word("liu yu", "刘昱", 1.0).unwrap();
+        e.record_selection_at("刘昱", 1);
+        e.record_selection_at("刘昱", 2);
+        assert_eq!(e.input_at("liuyu", 3)[0].text, "刘昱");
+        assert_eq!(e.lexicon().entry("刘昱").unwrap().1, 1.0, "召回不虚增词频");
+        assert_eq!(e.input_at("liu'yu", 3)[0].text, "刘昱", "尊重完整音节边界");
+        assert!(!e.input_at("liu", 3).iter().any(|c| c.text == "刘昱"));
+        assert!(!e.input_at("niuyu", 3).iter().any(|c| c.text == "刘昱" && c.features.typo_count == 0.0));
+        e.lexicon().set_custom_tsv("liu yu\t刘屿\n");
+        assert_eq!(e.input_at("liuyu", 3)[0].text, "刘屿", "手动词先于学习热度");
+    }
+
+    #[test]
+    fn learned_fuzzy_matches_do_not_displace_exact_personal_words() {
+        let mut e = engine("si\t四\t100000\nshi\t是\t100000\n");
+        e.set_fuzzy(true);
+        e.record_selection_at("四", 1);
+        for t in 1..10 {
+            e.record_selection_at("是", t);
+        }
+        let list = e.input_at("si", 20);
+        assert_eq!(list[0].text, "四", "学习热度只能提升完整精确读音");
+        assert!(list.iter().find(|c| c.text == "是").is_some_and(|c| c.features.fuzzy));
+    }
+
+    #[test]
+    fn custom_partial_readings_do_not_displace_exact_candidates() {
+        let e = engine("liu yu\t刘宇\t1000\n");
+        e.lexicon().set_custom_tsv("liu yuan\t刘源\nliu yu\t刘屿\n");
+        let exact = ranked("刘宇", "liu yu", 0.0, 5);
+        let mut completion = ranked("刘源", "liu yuan", 0.0, 5);
+        completion.features.prefix_completion = 2.0;
+        let mut abbrev = ranked("刘屿", "l y", 0.0, 2);
+        abbrev.features.full_jianpin = 1.0;
+        let mut list = vec![exact, completion, abbrev];
+        e.promote_custom(&mut list);
+        assert_eq!(list[0].text, "刘宇");
+        list.push(ranked("刘屿", "liu yu", 0.0, 5));
+        e.promote_custom(&mut list);
+        assert_eq!(list[0].text, "刘屿");
     }
 
     #[test]
@@ -5914,11 +6172,11 @@ mod tests {
             e.record_selection_at("了", t);
         }
         assert_eq!(texts("l", 300)[0], "了", "{:?}", texts("l", 300));
-        // 选几次的生僻字还是排第二（#161）
+        // 完整拼音不使用单声母简拼的 6 次 / 2 倍门槛
         for t in 0..4 {
             e.record_selection_at("骂", t);
         }
-        assert_eq!(&texts("ma", 100)[..2], ["吗", "骂"]);
+        assert_eq!(&texts("ma", 100)[..2], ["骂", "吗"]);
     }
 
     #[test]
@@ -6553,4 +6811,195 @@ mod peer_learning {
         assert!(!std::fs::read_to_string(&history).unwrap().contains("f\t我特\t"));
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+#[cfg(test)]
+mod transactional_learning {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Directory(std::path::PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("wowtype-engine-learning-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Directory { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    fn engine() -> Engine {
+        let lexicon: Arc<dyn Lexicon> = Arc::new(lexicon::MemoryLexicon::from_tsv_str("ni hao\t你好\t1000\n").unwrap());
+        let lm: Arc<dyn LanguageModel> = Arc::new(lm::BigramLm::default());
+        Engine::new(lexicon, lm).with_config(EngineConfig { auto_learn_threshold: 2, ..EngineConfig::default() })
+    }
+    #[test]
+    fn engine_start_learn_peer_refresh_does_not_readd_remote_counts() {
+        let directory = Directory::new();
+        let a = engine(); let b = engine();
+        a.start_learning_store(&directory.0).unwrap(); b.start_learning_store(&directory.0).unwrap();
+        let at = now_ms();
+        a.record_selection_at("共享", at); b.record_selection_at("共享", at);
+        a.save_learning().unwrap(); b.save_learning().unwrap(); a.save_learning().unwrap();
+        assert_eq!(a.history_count("共享"), 2); assert_eq!(b.history_count("共享"), 2);
+        a.record_selection_at("共享", now_ms()); a.save_learning().unwrap();
+        b.save_learning().unwrap(); assert_eq!(b.history_count("共享"), 3);
+        b.record_selection_at("共享", now_ms()); b.save_learning().unwrap(); a.save_learning().unwrap();
+        assert_eq!(a.history_count("共享"), 4);
+    }
+    #[test]
+    fn engine_undo_forget_and_restart_use_real_worker() {
+        let directory = Directory::new();
+        {
+            let a = engine(); a.start_learning_store(&directory.0).unwrap();
+            let start = a.learn_mark(); a.record_selection("撤销词"); let end = a.learn_mark();
+            assert!(a.undo_learning(start, end)); a.save_learning().unwrap(); assert_eq!(a.history_count("撤销词"), 0);
+            a.record_selection_with_pinyin("名字", Some("ming zi")); a.record_selection_with_pinyin("名字", Some("ming zi")); a.save_learning().unwrap();
+            assert!(a.forget_word("名字")); a.save_learning().unwrap();
+        }
+        let b = engine(); b.start_learning_store(&directory.0).unwrap(); b.save_learning().unwrap();
+        assert_eq!(b.history_count("撤销词"), 0); assert_eq!(b.history_count("名字"), 0);
+        assert!(!b.user_words().iter().any(|(_, word, _)| word == "名字"));
+    }
+    #[test]
+    fn name_second_observation_across_restart_is_learned() {
+        let directory = Directory::new();
+        {
+            let first = engine(); first.start_learning_store(&directory.0).unwrap();
+            first.record_selection_with_pinyin("张秋棠", Some("zhang qiu tang")); first.save_learning().unwrap();
+        }
+        {
+            let second = engine(); second.start_learning_store(&directory.0).unwrap();
+            second.record_selection_with_pinyin("张秋棠", Some("zhang qiu tang")); second.save_learning().unwrap();
+        }
+        let third = engine(); third.start_learning_store(&directory.0).unwrap(); third.save_learning().unwrap();
+        assert_eq!(third.history_count("张秋棠"), 2);
+        assert!(third.user_words().iter().any(|(_, word, _)| word == "张秋棠"));
+    }
+    #[test]
+    fn default_name_promotion_undo_survives_restart_and_can_learn_again() {
+        let directory = Directory::new();
+        {
+            let first = engine().with_config(EngineConfig::default());
+            first.start_learning_store(&directory.0).unwrap();
+            first.record_composed_word("沈知予", "shen zhi yu");
+            first.save_learning().unwrap();
+            assert!(first.is_new_word("沈知予"));
+            assert!(!first.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+        }
+        {
+            let second = engine().with_config(EngineConfig::default());
+            second.start_learning_store(&directory.0).unwrap();
+            let start = second.learn_mark();
+            second.record_composed_word("沈知予", "shen zhi yu");
+            let end = second.learn_mark();
+            second.save_learning().unwrap();
+            assert!(second.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+            assert!(second.undo_learning(start, end));
+            assert!(!second.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+            second.save_learning().unwrap();
+        }
+        {
+            let third = engine().with_config(EngineConfig::default());
+            third.start_learning_store(&directory.0).unwrap();
+            third.save_learning().unwrap();
+            assert_eq!(third.history_count("沈知予"), 1);
+            assert!(third.is_new_word("沈知予"));
+            assert!(!third.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+            third.record_composed_word("沈知予", "shen zhi yu");
+            third.save_learning().unwrap();
+            assert!(third.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+        }
+        let fourth = engine().with_config(EngineConfig::default());
+        fourth.start_learning_store(&directory.0).unwrap();
+        fourth.save_learning().unwrap();
+        assert_eq!(fourth.history_count("沈知予"), 2);
+        assert!(fourth.user_words().iter().any(|(_, word, _)| word == "沈知予"));
+    }
+    #[test]
+    fn ordinary_selection_confirms_fresh_composed_name_across_restart() {
+        let directory = Directory::new();
+        {
+            let first = engine().with_config(EngineConfig::default());
+            first.start_learning_store(&directory.0).unwrap();
+            first.record_composed_word("周知远", "zhou zhi yuan");
+            first.save_learning().unwrap();
+        }
+        let second = engine().with_config(EngineConfig::default());
+        second.start_learning_store(&directory.0).unwrap();
+        second.record_selection_with_pinyin("周知远", Some("zhou zhi yuan"));
+        second.save_learning().unwrap();
+        assert_eq!(second.history_count("周知远"), 2);
+        assert!(second.user_words().iter().any(|(_, word, _)| word == "周知远"));
+        assert!(!second.is_new_word("周知远"));
+    }
+    #[test]
+    fn peer_refresh_does_not_swallow_own_selection_undo() {
+        let directory = Directory::new();
+        {
+            let a = engine(); let b = engine();
+            a.start_learning_store(&directory.0).unwrap();
+            b.start_learning_store(&directory.0).unwrap();
+            let start = a.learn_mark();
+            a.record_selection("共享撤销");
+            let end = a.learn_mark();
+            a.save_learning().unwrap();
+            b.record_selection("共享撤销");
+            b.save_learning().unwrap();
+            a.save_learning().unwrap();
+            assert_eq!(a.history_count("共享撤销"), 2);
+            assert!(a.undo_learning(start, end));
+            assert_eq!(a.history_count("共享撤销"), 1);
+            a.save_learning().unwrap();
+        }
+        let reopened = engine();
+        reopened.start_learning_store(&directory.0).unwrap();
+        reopened.save_learning().unwrap();
+        assert_eq!(reopened.history_count("共享撤销"), 1);
+    }
+    #[test]
+    fn english_threshold_uses_both_engines_and_undo_keeps_peer_heat() {
+        let directory = Directory::new();
+        let a = engine().with_config(EngineConfig::default());
+        let b = engine().with_config(EngineConfig::default());
+        a.start_learning_store(&directory.0).unwrap();
+        b.start_learning_store(&directory.0).unwrap();
+        let start = a.learn_mark();
+        a.record_english_selection("Verah");
+        let end = a.learn_mark();
+        a.record_english_selection("Verah");
+        b.record_english_selection("VERAH");
+        b.record_english_selection("VERAH");
+        assert!(a.learned_english("verah").is_none());
+        assert!(b.learned_english("verah").is_none());
+        a.save_learning().unwrap(); b.save_learning().unwrap(); a.save_learning().unwrap();
+        assert!(a.learned_english("verah").is_some());
+        assert_eq!(a.user_english.read().unwrap()["verah"].entry.count.round(), 4.0);
+        assert!(a.undo_learning(start, end));
+        a.save_learning().unwrap();
+        assert_eq!(a.user_english.read().unwrap()["verah"].entry.count.round(), 3.0);
+    }
+    #[test]
+    fn failed_worker_write_retries_without_double_counting() {
+        let directory = Directory::new(); let temporary = directory.0.join(".learning.v1.json.learning.tmp");
+        std::fs::create_dir(&temporary).unwrap(); let e = engine(); e.start_learning_store(&directory.0).unwrap(); e.record_selection("重试");
+        assert!(e.save_learning().is_err()); assert!(!directory.0.join("learning.v1.json").exists());
+        std::fs::remove_dir(temporary).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop { if e.save_learning().is_ok() { break; } assert!(std::time::Instant::now() < deadline); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(e.history_count("重试"), 1);
+    }
+    #[test]
+    fn journal_schedules_partial_learning_without_save_request() {
+        let directory = Directory::new();
+        let e = engine(); e.start_learning_store(&directory.0).unwrap();
+        e.record_selection("尾部学习");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !directory.0.join("learning.v1.json").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let bytes = std::fs::read_to_string(directory.0.join("learning.v1.json")).unwrap();
+        assert!(bytes.contains("尾部学习"));
+    }
+
 }

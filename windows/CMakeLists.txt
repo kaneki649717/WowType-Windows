@@ -12,6 +12,14 @@
 cmake_minimum_required(VERSION 3.21)
 project(wowtype_windows LANGUAGES CXX RC)
 
+if(CMAKE_RC_COMPILER MATCHES "llvm-rc")
+  if(NOT CMAKE_RC_COMPILE_OBJECT MATCHES "[+][+] <CMAKE_RC_COMPILER>")
+    message(FATAL_ERROR "llvm-rc requires the CMake preprocessed resource rule")
+  endif()
+  string(REPLACE "++ <CMAKE_RC_COMPILER>" "++ <CMAKE_RC_COMPILER> /C65001"
+    CMAKE_RC_COMPILE_OBJECT "${CMAKE_RC_COMPILE_OBJECT}")
+endif()
+
 if(NOT MSVC)
   message(FATAL_ERROR "windows/ 只能用 MSVC 编（Linux 上测和平台无关的部分用 windows/test.sh）")
 endif()
@@ -105,13 +113,16 @@ target_link_libraries(wowtype-settings PRIVATE wowtype_common "${WOWTYPE_CORE_LI
   comctl32 comdlg32 shell32 ole32 user32 gdi32 bcrypt advapi32 winhttp dwmapi uxtheme)
 
 if(WOWTYPE_WINDOWS_TESTS)
+  add_executable(wowtype-windows-tsf-contract-test tests/tsf_contract_test.cpp)
   add_executable(wowtype-windows-harness tests/composer_test.cpp)
   target_link_libraries(wowtype-windows-harness PRIVATE wowtype_common "${WOWTYPE_CORE_LIB}" ${CORE_SYSTEM_LIBS})
   add_executable(wowtype-windows-config-dump tests/config_dump.cpp)
   target_link_libraries(wowtype-windows-config-dump PRIVATE wowtype_common)
+  add_executable(wowtype-windows-lexicon-pack-test tests/lexicon_pack_test.cpp)
+  target_link_libraries(wowtype-windows-lexicon-pack-test PRIVATE wowtype_common)
   # 端到端打字测试：要先装好输入法（CI 装完安装程序以后跑）
   add_executable(wowtype-windows-typing-test tests/typing_test.cpp)
-  target_link_libraries(wowtype-windows-typing-test PRIVATE ole32 uuid user32)
+  target_link_libraries(wowtype-windows-typing-test PRIVATE ole32 uuid user32 oleaut32 gdi32)
   # 下载续传：配 tests/range_server.py（会掐断连接的服务器）跑
   add_executable(wowtype-windows-download-test tests/download_test.cpp src/win/updater.cpp)
   target_link_libraries(wowtype-windows-download-test PRIVATE wowtype_common bcrypt winhttp)

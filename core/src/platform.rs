@@ -101,10 +101,9 @@ pub fn no_console_window(command: &mut Command) -> &mut Command {
 /// Windows：把子进程放进一个「句柄关了就杀掉里面所有进程」的 Job Object。
 ///
 /// Job 的句柄放在 static 里一直不关，输入法所在的进程（记事本、浏览器……）一退出，系统关掉句柄，
-/// llama-server 跟着退出，和 Linux 上的 PR_SET_PDEATHSIG 一个作用。建不了、放不进去就算了
-/// （照以前那样起，不为这个翻译不了）。
+/// llama-server 跟着退出，和 Linux 上的 PR_SET_PDEATHSIG 一个作用。建不了或无法关联时返回错误。
 #[cfg(windows)]
-pub fn tie_to_this_process(child: &std::process::Child) {
+pub fn tie_to_this_process(child: &std::process::Child) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
 
@@ -151,33 +150,41 @@ pub fn tie_to_this_process(child: &std::process::Child) {
             length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
     }
 
-    static JOB: OnceLock<Handle> = OnceLock::new();
+    #[cfg(target_pointer_width = "64")]
+    const _: [(); 144] = [(); std::mem::size_of::<ExtendedLimit>()];
+
+    static JOB: OnceLock<Result<Handle, i32>> = OnceLock::new();
     let job = *JOB.get_or_init(|| {
         // SAFETY: 参数都是空指针或者我们自己的结构体，长度和结构体一致
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job == 0 {
-                return 0;
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1));
             }
             let mut info = ExtendedLimit::default();
             info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
+            if SetInformationJobObject(
                 job,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
                 &info as *const ExtendedLimit as *const core::ffi::c_void,
                 std::mem::size_of::<ExtendedLimit>() as u32,
-            );
-            job
+            ) == 0 {
+                let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                CloseHandle(job);
+                return Err(error);
+            }
+            Ok(job)
         }
     });
-    if job != 0 {
-        // SAFETY: 子进程的句柄在 child 活着时有效
-        unsafe {
-            AssignProcessToJobObject(job, child.as_raw_handle() as Handle);
-        }
+    let job = job.map_err(std::io::Error::from_raw_os_error)?;
+    let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as Handle) };
+    if assigned == 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 #include "../common/keys.h"
 #include "../common/utf.h"
 #include "display_attribute.h"
+#include "dpi_scope.h"
 #include "edit_session.h"
 #include "engine_host.h"
 #include "globals.h"
@@ -22,6 +23,9 @@ using Microsoft::WRL::ComPtr;
 namespace wowtype::tsf {
 
 namespace {
+
+thread_local unsigned dispatchScopeDepth = 0;
+thread_local std::vector<ComPtr<TextService>> deferredServices;
 
 /// 输入框所在的顶层窗口（WindowMode 看换没换窗口）：先问文档的视图，问不到看这个线程的键盘焦点。
 HWND topLevelWindow(ITfDocumentMgr *focus) {
@@ -94,7 +98,10 @@ char32_t typedCharacter(UINT virtualKey, LPARAM lParam, uint32_t modifiers) {
     const UINT scan = (static_cast<UINT>(lParam) >> 16) & 0xFF;
     // 0x4：不改键盘状态（死键），Windows 10 1607 起
     const int n = ToUnicodeEx(virtualKey, scan, state, buffer, 8, 0x4, GetKeyboardLayout(0));
-    return n == 1 ? static_cast<char32_t>(buffer[0]) : 0;
+    if (n <= 0) return 0;
+    std::u16string text;
+    for (int i = 0; i < n; ++i) text.push_back(static_cast<char16_t>(buffer[i]));
+    return firstUtf16Width(text) == n ? static_cast<char32_t>(firstUtf16Scalar(text)) : 0;
 }
 
 bool isShift(WPARAM vk) { return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT; }
@@ -102,7 +109,8 @@ bool isShift(WPARAM vk) { return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_R
 /// 同一次按键：TSF 先问（OnTestKeyDown）后给（OnKeyDown）时 lParam 的高位（之前的按键状态、重复次数）可能不一样，
 /// 只比虚拟键码、扫描码和扩展键位。（CI 的端到端打字测试发现整个 lParam 比的话每个键都处理两遍。）
 bool sameKey(WPARAM w1, LPARAM l1, WPARAM w2, LPARAM l2) {
-    return w1 == w2 && ((static_cast<UINT>(l1) ^ static_cast<UINT>(l2)) & 0x01FF0000u) == 0;
+    return sameHardwareKey(static_cast<uint32_t>(w1), static_cast<uint32_t>(l1),
+                           static_cast<uint32_t>(w2), static_cast<uint32_t>(l2));
 }
 
 /// 设了环境变量 WOWTYPE_DEBUG_KEYS 时把每个按键回调记进日志（查按键处理了几遍用）。
@@ -160,25 +168,94 @@ ComPtr<ITfRange> selectionRange(TfEditCookie ec, ITfContext *context) {
     return range;
 }
 
-void setSelection(TfEditCookie ec, ITfContext *context, ITfRange *range) {
+HRESULT setSelection(TfEditCookie ec, ITfContext *context, ITfRange *range) {
+    TF_SELECTION current{};
+    ULONG fetched = 0;
+    const HRESULT selected = context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &current, &fetched);
+    ComPtr<ITfRange> previous;
+    previous.Attach(current.range);
+    LONG start = 1, end = 1;
+    BOOL collapsed = FALSE;
+    const bool targetCollapsed = SUCCEEDED(range->IsEmpty(ec, &collapsed)) && collapsed != FALSE;
+    if (SUCCEEDED(selected) && fetched == 1 && previous &&
+        (current.style.ase == TF_AE_NONE || targetCollapsed) && current.style.fInterimChar == FALSE &&
+        SUCCEEDED(previous->CompareStart(ec, range, TF_ANCHOR_START, &start)) && start == 0 &&
+        SUCCEEDED(previous->CompareEnd(ec, range, TF_ANCHOR_END, &end)) && end == 0) {
+        return S_OK;
+    }
     TF_SELECTION selection{};
     selection.range = range;
     selection.style.ase = TF_AE_NONE;
     selection.style.fInterimChar = FALSE;
-    context->SetSelection(ec, 1, &selection);
+    return context->SetSelection(ec, 1, &selection);
 }
 
-/// range 里的第一个 UTF-16 单元（读不到是 nullopt）。
-std::optional<wchar_t> firstUnit(TfEditCookie ec, ITfRange *range) {
+bool sameCompositionText(TfEditCookie ec, ITfRange *range, const std::wstring &text) {
+    ComPtr<ITfRange> reader;
+    if (FAILED(range->Clone(&reader)) || !reader) return false;
+    return rangeTextMatches<wchar_t>(text, [&](wchar_t *buffer, std::size_t capacity) {
+        ULONG fetched = 0;
+        BOOL empty = FALSE;
+        const HRESULT read = reader->GetText(ec, TF_TF_MOVESTART, buffer, static_cast<ULONG>(capacity), &fetched);
+        const HRESULT extent = SUCCEEDED(read) ? reader->IsEmpty(ec, &empty) : E_FAIL;
+        return RangeTextRead{fetched, empty != FALSE, SUCCEEDED(read) && SUCCEEDED(extent)};
+    });
+}
+
+bool sameObject(IUnknown *a, IUnknown *b) {
+    if (!a || !b) return a == b;
+    ComPtr<IUnknown> first, second;
+    return SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&first))) &&
+           SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&second))) && first.Get() == second.Get();
+}
+
+HRESULT adjacentText(TfEditCookie ec, ITfRange *range, bool before, std::u16string &text) {
+    ComPtr<ITfRange> adjacent;
+    HRESULT hr = range->Clone(&adjacent);
+    if (FAILED(hr) || !adjacent) return FAILED(hr) ? hr : E_FAIL;
+    hr = adjacent->Collapse(ec, before ? TF_ANCHOR_START : TF_ANCHOR_END);
+    if (FAILED(hr)) return hr;
+    LONG moved = 0;
+    hr = before ? adjacent->ShiftStart(ec, -2, &moved, nullptr) : adjacent->ShiftEnd(ec, 2, &moved, nullptr);
+    if (FAILED(hr)) return hr;
     wchar_t buffer[2] = {};
     ULONG got = 0;
-    if (FAILED(range->GetText(ec, 0, buffer, 1, &got)) || got != 1) {
-        return std::nullopt;
-    }
-    return buffer[0];
+    hr = adjacent->GetText(ec, 0, buffer, 2, &got);
+    if (FAILED(hr)) return hr;
+    text.clear();
+    for (ULONG i = 0; i < got; ++i) text.push_back(static_cast<char16_t>(buffer[i]));
+    return S_OK;
 }
 
 } // namespace
+
+class TextService::CallbackScope {
+public:
+    explicit CallbackScope(TextService &service) : self_(&service), service_(service) {
+        ++service_.callbackDepth_;
+        ++dispatchScopeDepth;
+    }
+    ~CallbackScope() { service_.finishCallback(); }
+private:
+    ComPtr<TextService> self_;
+    TextService &service_;
+};
+
+class TextService::CoreScope {
+public:
+    explicit CoreScope(TextService &service) : self_(&service), service_(service), lock_(EngineHost::instance().mutex()) {
+        ++service_.callbackDepth_;
+        ++dispatchScopeDepth;
+    }
+    ~CoreScope() {
+        lock_.unlock();
+        service_.finishCallback();
+    }
+private:
+    ComPtr<TextService> self_;
+    TextService &service_;
+    std::unique_lock<std::recursive_mutex> lock_;
+};
 
 TextService::TextService() { dllAddRef(); }
 
@@ -200,6 +277,8 @@ STDMETHODIMP TextService::QueryInterface(REFIID riid, void **ppv) {
         *ppv = static_cast<ITfCompositionSink *>(this);
     } else if (IsEqualIID(riid, __uuidof(ITfThreadFocusSink))) {
         *ppv = static_cast<ITfThreadFocusSink *>(this);
+    } else if (IsEqualIID(riid, __uuidof(ITfTextLayoutSink))) {
+        *ppv = static_cast<ITfTextLayoutSink *>(this);
     } else if (IsEqualIID(riid, __uuidof(ITfDisplayAttributeProvider))) {
         *ppv = static_cast<ITfDisplayAttributeProvider *>(this);
     } else {
@@ -226,10 +305,21 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr *threadMgr, TfClientId clientId)
 }
 
 STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId, DWORD) {
+    if (!threadMgr || wowtype_abi_version() / 1000 != WOWTYPE_ABI_VERSION_MAJOR) {
+        log(L"TSF activation rejected: missing thread manager or incompatible core ABI");
+        return E_FAIL;
+    }
+    if (activated_) return E_UNEXPECTED;
+    if (!window_) window_ = std::make_unique<CandidateWindow>();
+    if (!window_->prepare()) return E_FAIL;
+    ++activationEpoch_;
+    activated_ = true;
     threadMgr_ = threadMgr;
+    BOOL focused = TRUE;
+    threadFocused_ = FAILED(threadMgr_->IsThreadFocus(&focused)) || focused != FALSE;
     clientId_ = clientId;
     auto &host = EngineHost::instance();
-    std::lock_guard<std::recursive_mutex> lock(host.mutex());
+    CoreScope lock(*this);
     host.ensureLoading();
 
     ComPtr<ITfSource> source;
@@ -249,32 +339,34 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
         categories->RegisterGUID(kGuidDisplayAttributeInput, &inputAttribute_);
     }
 
-    window_ = std::make_unique<CandidateWindow>();
     window_->onSelect = [this](int index) {
-        std::lock_guard<std::recursive_mutex> inner(EngineHost::instance().mutex());
-        if (composer_) {
+        CoreScope inner(*this);
+        if (composer_ && popupInteractive()) {
             sync();
+            if (!popupInteractive()) return;
             composer_->select(index);
             flush(currentContext());
         }
     };
     window_->onPage = [this](bool forward) {
-        std::lock_guard<std::recursive_mutex> inner(EngineHost::instance().mutex());
-        if (composer_) {
+        CoreScope inner(*this);
+        if (composer_ && popupInteractive()) {
             sync();
+            if (!popupInteractive()) return;
             composer_->turnPage(forward);
             flush(currentContext());
         }
     };
     // 右键「忘掉这个词」（#229）：学过的词才出菜单，点了和 Ctrl+Delete 一样
     window_->canForget = [this](int index) {
-        std::lock_guard<std::recursive_mutex> inner(EngineHost::instance().mutex());
-        return composer_ && composer_->canForget(index);
+        CoreScope inner(*this);
+        return composer_ && popupInteractive() && composer_->canForget(index);
     };
     window_->onForget = [this](int index) {
-        std::lock_guard<std::recursive_mutex> inner(EngineHost::instance().mutex());
-        if (composer_) {
+        CoreScope inner(*this);
+        if (composer_ && popupInteractive()) {
             sync();
+            if (!popupInteractive()) return;
             composer_->forget(index);
             flush(currentContext());
         }
@@ -282,13 +374,24 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
     window_->onTimer = [this](UINT_PTR id) { onTimer(id); };
 
     composer_ = std::make_unique<Composer>(host.engine(), this);
-    composer_->onCommit = [](const std::string &) { EngineHost::instance().didCommit(); };
+    composer_->onCommit = [this](const std::string &) {
+        if (!ops_.empty() && ops_.back().kind == Op::Kind::Insert) ops_.back().learned = true;
+    };
     composer_->onForget = [] { EngineHost::instance().didForget(); };
     composer_->onCommitStats = [this](const std::string &text, const std::string &source, const std::string &scheme,
                                       int index) {
-        EngineHost::instance().recordCommit(text, source, scheme, index, around_.password);
+        if (!ops_.empty() && ops_.back().kind == Op::Kind::Insert) {
+            Op &op = ops_.back();
+            op.hasStats = true;
+            op.sensitive = !around_.scopeKnown || around_.password;
+            op.source = source;
+            op.scheme = scheme;
+            op.candidateIndex = index;
+        }
     };
-    composer_->sampleClipboard = [] { EngineHost::instance().sampleClipboard(); };
+    composer_->sampleClipboard = [this] {
+        if (around_.scopeKnown && !around_.password) EngineHost::instance().sampleClipboard();
+    };
     composer_->onTranslatePoll = [this](uint32_t) {
         if (window_) {
             window_->setTimer(kTranslateTimer, kTranslatePollMs);
@@ -313,12 +416,13 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
 
     ComPtr<ITfDocumentMgr> focus;
     if (SUCCEEDED(threadMgr_->GetFocus(&focus)) && focus) {
-        focus->GetTop(&focusContext_);
+        ComPtr<ITfContext> context;
+        focus->GetTop(&context);
+        setFocusContext(context.Get());
     }
     // 记下现在的窗口：切到 WowType 的这一下按上面的 InitialMode，之后换了窗口、应用再按 WindowMode（#254）
     lastWindow_ = topLevelWindow(focus.Get());
-    // 剪贴板历史（设置里打开时）：切到输入法时看一眼（和另两端一样）
-    host.sampleClipboard();
+    sampleClipboardPending_ = focusContext_ != nullptr;
     // 每天最多查一次有没有新版本（后台，有新版时任务栏菜单里多一项），和 macOS 一样
     host.checkUpdateIfDue();
     return S_OK;
@@ -326,14 +430,24 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
 
 STDMETHODIMP TextService::Deactivate() {
     auto &host = EngineHost::instance();
-    std::lock_guard<std::recursive_mutex> lock(host.mutex());
+    CoreScope lock(*this);
+    threadFocused_ = false;
+    activated_ = false;
+    sampleClipboardPending_ = false;
+    sampleClipboardReady_ = false;
+    invalidatePopup();
     host.voice().cancel(this);
     endComposition();
+    editQueue_.markAllForPersistence();
     if (window_) {
         window_->killTimer(kVoiceTimer);
         window_->killTimer(kTranslateTimer);
         window_->killTimer(kModeHintTimer);
-        window_->hide();
+        window_->onSelect = {};
+        window_->onPage = {};
+        window_->canForget = {};
+        window_->onForget = {};
+        window_->onTimer = {};
     }
     host.save();
     host.flushStats();
@@ -363,9 +477,11 @@ STDMETHODIMP TextService::Deactivate() {
     }
     threadMgrSinkCookie_ = threadFocusSinkCookie_ = TF_INVALID_COOKIE;
     keySinkAdvised_ = false;
+    ops_.clear();
+    setFocusContext(nullptr);
     composer_.reset();
-    window_.reset();
     page_.reset();
+    ++popupRevision_;
     focusContext_.Reset();
     threadMgr_.Reset();
     clientId_ = TF_CLIENTID_NULL;
@@ -391,11 +507,42 @@ void TextService::sync() {
     }
 }
 
-ITfContext *TextService::currentContext() {
-    if (composition_ && compositionContext_) {
-        return compositionContext_.Get();
+ITfContext *TextService::currentContext() { return focusContext_.Get(); }
+
+bool TextService::inputReadCurrent(const FocusReadIdentity &read, ITfContext *context) const {
+    const bool matches = sameObject(context, focusContext_.Get());
+    return focusReadIsCurrent(read, {activationEpoch_, focusGeneration_, focusSession_}, activated_, threadFocused_, matches);
+}
+
+void TextService::setFocusContext(ITfContext *context) {
+    if (sameObject(focusContext_.Get(), context)) return;
+    if (focusContext_ && layoutSinkCookie_ != TF_INVALID_COOKIE) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(focusContext_.As(&source))) source->UnadviseSink(layoutSinkCookie_);
     }
-    return focusContext_.Get();
+    layoutSinkCookie_ = TF_INVALID_COOKIE;
+    focusContext_ = context;
+    ++focusGeneration_;
+    around_ = Surroundings{};
+    sampleClipboardPending_ = context != nullptr;
+    sampleClipboardReady_ = false;
+    popupRestorePending_ = false;
+    lastInserted_ = 0;
+    pendingDown_.reset();
+    handledUp_.reset();
+    anchor_ = RECT{};
+    anchorView_.Reset();
+    anchorValid_ = false;
+    anchorUpdatedAt_ = 0;
+    invalidatePopup();
+    if (focusContext_) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(focusContext_.As(&source))) {
+            const HRESULT hr = source->AdviseSink(__uuidof(ITfTextLayoutSink), static_cast<ITfTextLayoutSink *>(this),
+                                                  &layoutSinkCookie_);
+            if (FAILED(hr)) log(L"TSF layout subscription failed: " + std::to_wstring(hr));
+        }
+    }
 }
 
 bool TextService::keyboardDisabled(ITfContext *context) {
@@ -449,7 +596,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext *context, WPARAM wParam, LPAR
         return E_INVALIDARG;
     }
     // 同一个键问了两遍（有的应用会），照第一次答，不再处理
-    if (pendingDown_ && sameKey(pendingDown_->wParam, pendingDown_->lParam, wParam, lParam)) {
+    if (pendingDown_ && sameObject(pendingDown_->context.Get(), context) && sameKey(pendingDown_->wParam, pendingDown_->lParam, wParam, lParam)) {
         *eaten = TRUE;
         traceKey(L"OnTestKeyDown（问过了）", wParam, lParam, *eaten);
         return S_OK;
@@ -459,7 +606,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext *context, WPARAM wParam, LPAR
     *eaten = processKeyDown(context, wParam, lParam) ? TRUE : FALSE;
     if (*eaten) {
         // 吃掉的键接着会来 OnKeyDown：那时照这次的答
-        pendingDown_ = PendingKey{wParam, lParam};
+        pendingDown_ = PendingKey{ComPtr<ITfContext>(context), wParam, lParam, true};
     }
     traceKey(L"OnTestKeyDown", wParam, lParam, *eaten);
     return S_OK;
@@ -469,7 +616,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext *context, WPARAM wParam, LPARAM l
     if (!eaten) {
         return E_INVALIDARG;
     }
-    if (pendingDown_ && sameKey(pendingDown_->wParam, pendingDown_->lParam, wParam, lParam)) {
+    if (pendingDown_ && sameObject(pendingDown_->context.Get(), context) && sameKey(pendingDown_->wParam, pendingDown_->lParam, wParam, lParam)) {
         pendingDown_.reset();
         *eaten = TRUE;
         traceKey(L"OnKeyDown（问的时候处理过了）", wParam, lParam, *eaten);
@@ -487,12 +634,12 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext *context, WPARAM wParam, LPARAM
     if (!eaten) {
         return E_INVALIDARG;
     }
-    if (handledUp_ && sameKey(handledUp_->wParam, handledUp_->lParam, wParam, lParam)) {
+    if (handledUp_ && sameObject(handledUp_->context.Get(), context) && sameKey(handledUp_->wParam, handledUp_->lParam, wParam, lParam)) {
         *eaten = handledUp_->eaten ? TRUE : FALSE;
         return S_OK;
     }
     const bool up = processKeyUp(context, wParam, lParam);
-    handledUp_ = PendingKey{wParam, lParam, up};
+    handledUp_ = PendingKey{ComPtr<ITfContext>(context), wParam, lParam, up};
     *eaten = up ? TRUE : FALSE;
     return S_OK;
 }
@@ -503,25 +650,29 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext *context, WPARAM wParam, LPARAM lPa
 
 bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam) {
     auto &host = EngineHost::instance();
-    std::lock_guard<std::recursive_mutex> lock(host.mutex());
-    if (!composer_) {
+    CoreScope lock(*this);
+    if (!composer_ || !activated_ || !threadFocused_) {
         return false;
     }
-    if (context) {
-        focusContext_ = context;
+    const uint64_t focusSession = focusSession_;
+    const uint64_t epoch = activationEpoch_;
+    if (context && !sameObject(context, focusContext_.Get())) {
+        host.voice().cancel(this);
+        endComposition();
+        setFocusContext(context);
     }
+    const uint64_t generation = focusGeneration_;
     sync();
     if (keyboardDisabled(context) || !keyboardOpen()) {
         return false;
     }
+    if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;
+    readSurroundings(context);
+    if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;
     const auto virtualKey = static_cast<UINT>(wParam);
     const bool repeat = (lParam & (1 << 30)) != 0;
     if (!repeat) {
-        // 按键热力图（TypingStats 开着时）：扫描码，扩展键或上 0xE000；自动重复不算，密码框在下面读到以后才知道，
-        // 这里先按上一个键读到的算（和 macOS 看系统的安全输入一样，只是近似）
-        const uint32_t scan = (static_cast<uint32_t>(lParam) >> 16) & 0xFF;
-        const uint32_t code = scan | ((lParam & (1 << 24)) ? 0xE000u : 0u);
-        host.recordKey(code, around_.password);
+        host.recordKey(hardwareKeyCode(static_cast<uint32_t>(lParam)), !around_.scopeKnown || around_.password);
     }
     const Composer::Mode modeBefore = composer_->mode();
     if (const auto voice = voiceKey(context, wParam, lParam, true)) {
@@ -530,7 +681,8 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
     if (isShift(wParam)) {
         // Shift 的按下交给会话判断单按；按住不放的自动重复不算（会话不重新计时）。修饰键永远交给应用
         if (!repeat) {
-            composer_->shiftChanged(true, otherModifiersHeld(), monotonicMs(), isRightShift(wParam, lParam));
+            composer_->shiftChanged(true, otherModifiersHeld(), monotonicMs(), isRightShift(wParam, lParam),
+                                    hardwareKeyCode(static_cast<uint32_t>(lParam)), repeat);
         }
         if (composer_->mode() != modeBefore) {
             // 过了双击间隔才按下 Shift（定时器晚了）：等着的那一下单按在这里切（#253）
@@ -555,10 +707,9 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
         flush(context);
         return true;
     }
-    readSurroundings(context);
     const uint32_t modifiers = currentModifiers();
     const bool extended = (lParam & (1 << 24)) != 0;
-    const auto key = translateVirtualKey(virtualKey, typedCharacter(virtualKey, lParam, modifiers), modifiers, extended);
+    auto key = translateVirtualKey(virtualKey, typedCharacter(virtualKey, lParam, modifiers), modifiers, extended);
     bool eaten;
     if (!key) {
         // 翻不出来的键（F 键、别的键盘布局打出的非 ASCII 字符）：打字途中、互译攒着原文、
@@ -566,6 +717,8 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
         composer_->otherModifierChanged();
         eaten = composer_->hasPendingText() || composer_->openPanel() != Composer::Panel::None;
     } else {
+        key->code = hardwareKeyCode(static_cast<uint32_t>(lParam));
+        key->repeat = repeat;
         eaten = composer_->handle(*key);
         if (!eaten) {
             // 交给应用的键也记下来（读不到光标前的字时，20:22 的冒号要知道前面是数字）；快捷键之后就不知道了
@@ -582,16 +735,28 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
 
 bool TextService::processKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam) {
     auto &host = EngineHost::instance();
-    std::lock_guard<std::recursive_mutex> lock(host.mutex());
-    if (!composer_) {
+    CoreScope lock(*this);
+    if (!composer_ || !activated_ || !threadFocused_) {
         return false;
     }
-    if (context) {
-        focusContext_ = context;
+    const uint64_t focusSession = focusSession_;
+    const uint64_t epoch = activationEpoch_;
+    const auto &configuredVoiceKey = host.voice().key();
+    const bool right = (lParam & (1 << 24)) != 0;
+    if (!isShift(wParam) &&
+        (!configuredVoiceKey || !configuredVoiceKey->matches(static_cast<uint32_t>(wParam), right))) return false;
+    if (context && !sameObject(context, focusContext_.Get())) {
+        host.voice().cancel(this);
+        endComposition();
+        setFocusContext(context);
     }
+    const uint64_t generation = focusGeneration_;
     if (keyboardDisabled(context) || !keyboardOpen()) {
         return false;
     }
+    if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;
+    readSurroundings(context);
+    if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;
     if (const auto voice = voiceKey(context, wParam, lParam, false)) {
         return *voice;
     }
@@ -599,7 +764,8 @@ bool TextService::processKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam
         return false;
     }
     // 单按 Shift 在松开时才算：打到一半切英文时会话把打的字母放进 commit
-    if (composer_->shiftChanged(false, otherModifiersHeld(), monotonicMs(), isRightShift(wParam, lParam))) {
+    if (composer_->shiftChanged(false, otherModifiersHeld(), monotonicMs(), isRightShift(wParam, lParam),
+                                hardwareKeyCode(static_cast<uint32_t>(lParam)), false)) {
         modeChanged();
     }
     flush(context);
@@ -613,6 +779,14 @@ std::optional<bool> TextService::voiceKey(ITfContext *context, WPARAM wParam, LP
     if (!key || !key->matches(static_cast<uint32_t>(wParam), right)) {
         return std::nullopt;
     }
+    if (!around_.scopeKnown || around_.password) {
+        voice.cancel(this);
+        return false;
+    }
+    if (down && !(lParam & (1 << 30))) {
+        voiceContext_ = context;
+        voiceGeneration_ = focusGeneration_;
+    }
     voice.onStartPolling = [this] {
         if (window_) {
             window_->setTimer(kVoiceTimer, VoiceInput::kPollMs);
@@ -620,9 +794,7 @@ std::optional<bool> TextService::voiceKey(ITfContext *context, WPARAM wParam, LP
     };
     voice.copyToClipboard = [this](const std::string &text) {
         // 密码框里说的话不进剪贴板
-        if (!around_.password) {
-            copyToClipboard(text);
-        }
+        if (voiceAllowed()) copyToClipboard(text);
     };
     if (down && key->modifier) {
         // 和别的修饰键一样：按住 Shift 时按了它，这次 Shift 不算单按（等双击的那一下单按先切，#253）
@@ -638,7 +810,14 @@ std::optional<bool> TextService::voiceKey(ITfContext *context, WPARAM wParam, LP
     return eaten;
 }
 
+bool TextService::voiceAllowed() {
+    if (voiceGeneration_ != focusGeneration_ || !sameObject(voiceContext_.Get(), focusContext_.Get())) return false;
+    readSurroundings(focusContext_.Get());
+    return around_.scopeKnown && !around_.password;
+}
+
 void TextService::voiceShow(const std::optional<std::string> &status, const std::string &partial) {
+    if (status && !voiceAllowed()) return;
     setMarkedText(partial, static_cast<int>(partial.size()));
     if (status) {
         CandidatePage page;
@@ -650,6 +829,7 @@ void TextService::voiceShow(const std::optional<std::string> &status, const std:
 }
 
 void TextService::voiceCommit(const std::string &text) {
+    if (!voiceAllowed()) return;
     setMarkedText("", 0);
     showCandidates(nullptr);
     if (!text.empty() && composer_) {
@@ -658,9 +838,57 @@ void TextService::voiceCommit(const std::string &text) {
     }
 }
 
+void TextService::readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found) {
+    ComPtr<ITfProperty> property;
+    if (SUCCEEDED(context->GetProperty(kGuidPropInputScope, &property))) {
+        VARIANT value;
+        VariantInit(&value);
+        const HRESULT scopeResult = property->GetValue(ec, range, &value);
+        if (SUCCEEDED(scopeResult) && (value.vt == VT_EMPTY || value.vt == VT_NULL)) found.scopeKnown = true;
+        if (SUCCEEDED(scopeResult) && value.vt == VT_UNKNOWN && value.punkVal) {
+            ComPtr<ITfInputScope> scope;
+            if (SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&scope)))) {
+                InputScope *scopes = nullptr;
+                UINT count = 0;
+                if (SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && (scopes || count == 0)) {
+                    found.scopeKnown = true;
+                    for (UINT i = 0; i < count; ++i) {
+                        switch (scopes[i]) {
+                        case IS_PRIVATE:
+                        case IS_NUMERIC_PASSWORD:
+                        case IS_NUMERIC_PIN:
+                        case IS_ALPHANUMERIC_PIN:
+                        case IS_ALPHANUMERIC_PIN_SET:
+                        case IS_PASSWORD:
+                            found.password = true;
+                            found.noAutoSpace = true;
+                            break;
+                        case IS_URL:
+                        case IS_EMAIL_SMTPEMAILADDRESS:
+                        case IS_EMAIL_USERNAME:
+                        case IS_NUMBER:
+                        case IS_DIGITS:
+                        case IS_TELEPHONE_FULLTELEPHONENUMBER:
+                            found.noAutoSpace = true;
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                    CoTaskMemFree(scopes);
+                }
+            }
+        }
+        VariantClear(&value);
+    }
+}
+
 void TextService::readSurroundings(ITfContext *context) {
+    const uint64_t focusSession = focusSession_;
+    const uint64_t generation = focusGeneration_;
+    const uint64_t epoch = activationEpoch_;
     around_ = Surroundings{};
-    if (!context) {
+    if (!context || !activated_ || !threadFocused_) {
         return;
     }
     Surroundings found;
@@ -670,7 +898,7 @@ void TextService::readSurroundings(ITfContext *context) {
         [&](TfEditCookie ec) -> HRESULT {
             ComPtr<ITfRange> range;
             bool emptySelection = true;
-            if (composition_) {
+            if (composition_ && sameObject(compositionContext_.Get(), context)) {
                 composition_->GetRange(&range);
             } else {
                 range = selectionRange(ec, context);
@@ -682,86 +910,28 @@ void TextService::readSurroundings(ITfContext *context) {
             if (!range) {
                 return E_FAIL;
             }
-            // 光标（或编辑区）前一个字
-            ComPtr<ITfRange> before;
-            if (SUCCEEDED(range->Clone(&before))) {
-                before->Collapse(ec, TF_ANCHOR_START);
-                LONG moved = 0;
-                if (SUCCEEDED(before->ShiftStart(ec, -1, &moved, nullptr)) && moved == -1) {
-                    const auto unit = firstUnit(ec, before.Get());
-                    if (!unit) {
-                        return E_FAIL;
-                    }
-                    found.prev = *unit;
-                    if (*unit >= 0xDC00 && *unit < 0xE000 && SUCCEEDED(before->ShiftStart(ec, -1, &moved, nullptr)) &&
-                        moved == -1) {
-                        wchar_t pair[2] = {};
-                        ULONG got = 0;
-                        if (SUCCEEDED(before->GetText(ec, 0, pair, 2, &got)) && got == 2 && pair[0] >= 0xD800 &&
-                            pair[0] < 0xDC00) {
-                            found.prev = 0x10000u + ((static_cast<uint32_t>(pair[0]) - 0xD800u) << 10) +
-                                         (static_cast<uint32_t>(pair[1]) - 0xDC00u);
-                        }
-                    }
-                }
-            }
-            // 光标（或编辑区）后一个字；有选区时不报（打的字会换掉选中的）
+            std::u16string before;
+            if (FAILED(adjacentText(ec, range.Get(), true, before))) return E_FAIL;
+            found.prev = lastUtf16Scalar(before);
             if (emptySelection) {
-                ComPtr<ITfRange> after;
-                if (SUCCEEDED(range->Clone(&after))) {
-                    after->Collapse(ec, TF_ANCHOR_END);
-                    LONG moved = 0;
-                    if (SUCCEEDED(after->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1) {
-                        if (const auto unit = firstUnit(ec, after.Get())) {
-                            found.next = *unit;
-                        }
-                    } else {
-                        found.next = 0u; // 光标后确实没有字
-                    }
-                }
+                std::u16string after;
+                if (FAILED(adjacentText(ec, range.Get(), false, after))) return E_FAIL;
+                found.next = firstUtf16Scalar(after);
             }
             found.editable = emptySelection;
-            // 输入框的类型（InputScope）：密码框不学词、不翻译，网址、邮箱、数字框不补空格
-            ComPtr<ITfProperty> property;
-            if (SUCCEEDED(context->GetProperty(kGuidPropInputScope, &property))) {
-                VARIANT value;
-                VariantInit(&value);
-                if (SUCCEEDED(property->GetValue(ec, range.Get(), &value)) && value.vt == VT_UNKNOWN && value.punkVal) {
-                    ComPtr<ITfInputScope> scope;
-                    if (SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&scope)))) {
-                        InputScope *scopes = nullptr;
-                        UINT count = 0;
-                        if (SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && scopes) {
-                            for (UINT i = 0; i < count; ++i) {
-                                switch (scopes[i]) {
-                                case IS_PASSWORD:
-                                    found.password = true;
-                                    found.noAutoSpace = true;
-                                    break;
-                                case IS_URL:
-                                case IS_EMAIL_SMTPEMAILADDRESS:
-                                case IS_EMAIL_USERNAME:
-                                case IS_NUMBER:
-                                case IS_DIGITS:
-                                case IS_TELEPHONE_FULLTELEPHONENUMBER:
-                                    found.noAutoSpace = true;
-                                    break;
-                                default:
-                                    break;
-                                }
-                            }
-                            CoTaskMemFree(scopes);
-                        }
-                    }
-                }
-                VariantClear(&value);
-            }
+            readInputScope(ec, context, range.Get(), found);
             found.known = true;
             return S_OK;
         },
         &result);
-    if (SUCCEEDED(hr) && SUCCEEDED(result) && found.known) {
+    if (SUCCEEDED(hr) && SUCCEEDED(result) && found.known &&
+        inputReadCurrent({epoch, generation, focusSession}, context)) {
         around_ = found;
+        if (sampleClipboardPending_ && found.scopeKnown) {
+            sampleClipboardPending_ = false;
+            sampleClipboardReady_ = !found.password;
+            if (sampleClipboardReady_) scheduleDeferred();
+        }
     }
 }
 
@@ -769,7 +939,7 @@ uint32_t TextService::previousCharacter() { return around_.known ? around_.prev 
 
 uint32_t TextService::inputHints() {
     uint32_t hints = 0;
-    if (around_.password) {
+    if (!around_.scopeKnown || around_.password) {
         hints |= WOWTYPE_KEY_HINT_NO_LEARN | WOWTYPE_KEY_HINT_NO_TRANSLATE;
     }
     if (around_.noAutoSpace) {
@@ -794,6 +964,7 @@ void TextService::setMarkedText(const std::string &text, int cursorBytes) {
 }
 
 void TextService::showCandidates(const CandidatePage *page) {
+    popupRestorePending_ = false;
     if (window_) {
         window_->killTimer(kModeHintTimer);
     }
@@ -803,6 +974,7 @@ void TextService::showCandidates(const CandidatePage *page) {
     } else {
         page_.reset();
     }
+    ++popupRevision_;
     pageDirty_ = true;
 }
 
@@ -818,166 +990,497 @@ bool TextService::deletePair() {
     if (!canEditAroundCaret()) {
         return false;
     }
-    ops_.push_back(Op{Op::Kind::DeletePair, L"", 0});
+    Op op{Op::Kind::DeletePair, L"", 0};
+    op.previous = around_.prev;
+    op.next = around_.next.value_or(0);
+    ops_.push_back(std::move(op));
     return true;
 }
 
 // ---------------------------------------------------------------- 编辑会话里改文字
 
 void TextService::flush(ITfContext *context) {
-    if (ops_.empty() && !pageDirty_) {
-        return;
-    }
+    if (ops_.empty() && !pageDirty_) return;
     if (!context) {
-        // 没有输入框（桌面、没有焦点）：改不了字，候选框收起
         ops_.clear();
-        if (pageDirty_ && window_ && !page_) {
-            window_->hide();
-        }
+        page_.reset();
         pageDirty_ = false;
+        invalidatePopup();
         return;
     }
-    ComPtr<TextService> self(this);
-    ComPtr<ITfContext> target(context);
-    EditSession::run(context, clientId_, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, [self, target](TfEditCookie ec) {
-        std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
-        self->applyOps(ec, target.Get());
-        return S_OK;
-    });
-}
-
-void TextService::applyOps(TfEditCookie ec, ITfContext *context) {
-    std::vector<Op> ops;
-    ops.swap(ops_);
-    for (const Op &op : ops) {
-        switch (op.kind) {
-        case Op::Kind::Insert: commitText(ec, context, op.text); break;
-        case Op::Kind::Mark: setComposition(ec, context, op.text, op.value); break;
-        case Op::Kind::MoveCaret: applyCaretMove(ec, context, op.value); break;
-        case Op::Kind::DeletePair: applyDeletePair(ec, context); break;
-        }
+    if (!ops_.empty()) {
+        auto batch = std::make_shared<EditBatch>();
+        batch->context = context;
+        batch->clientId = clientId_;
+        batch->ops.swap(ops_);
+        batch->generation = focusGeneration_;
+        batch->epoch = activationEpoch_;
+        editQueue_.push(std::move(batch));
     }
     if (pageDirty_) {
-        updateWindow(ec, context);
+        pageDirty_ = false;
+        requestPopup(true);
+    }
+    scheduleDeferred();
+}
+
+void TextService::finishCallback() {
+    --callbackDepth_;
+    if (--dispatchScopeDepth != 0) return;
+    auto waiting = std::move(deferredServices);
+    deferredServices.clear();
+    if (deferredNeeded_) scheduleDeferred();
+    for (auto &service : waiting) {
+        if (service->deferredNeeded_) service->scheduleDeferred();
     }
 }
 
-bool TextService::startComposition(TfEditCookie ec, ITfContext *context) {
+void TextService::scheduleDeferred() {
+    deferredNeeded_ = true;
+    if (dispatchScopeDepth) {
+        const auto found = std::find_if(deferredServices.begin(), deferredServices.end(),
+                                        [this](const auto &service) { return service.Get() == this; });
+        if (found == deferredServices.end()) deferredServices.emplace_back(this);
+        return;
+    }
+    if (callbackDepth_ || deferredRunning_ || !window_) return;
+    ComPtr<TextService> self(this);
+    if (!window_->defer([self] { self->runDeferred(); })) {
+        log(L"TSF deferred dispatch failed: " + std::to_wstring(GetLastError()));
+    }
+}
+
+void TextService::runDeferred() {
+    if (dispatchScopeDepth) {
+        scheduleDeferred();
+        return;
+    }
+    if (callbackDepth_ || deferredRunning_) return;
+    deferredRunning_ = true;
+    deferredNeeded_ = false;
+    if (hideRequested_) {
+        const bool animate = hideAnimated_;
+        hideRequested_ = false;
+        hideAnimated_ = false;
+        if (window_) window_->hide(animate);
+    }
+    if (commitAnimation_) {
+        commitAnimation_ = false;
+        if (window_ && activated_ && threadFocused_) window_->animateCommit();
+    }
+    publishPopup();
+    if (!editQueue_.empty()) {
+        drainEdits();
+    } else {
+        readPopup();
+    }
+    if (sampleClipboardReady_ && editQueue_.empty() && !popupReads_.active() &&
+        !popupReads_.pending() && !popupResult_) {
+        CoreScope lock(*this);
+        sampleClipboardReady_ = false;
+        if (activated_ && threadFocused_ && around_.scopeKnown && !around_.password) {
+            EngineHost::instance().sampleClipboard();
+        }
+    }
+    const bool again = deferredNeeded_ || popupResult_.has_value() ||
+                       (!editQueue_.active() && editQueue_.pending()) ||
+                       (editQueue_.empty() && !popupReads_.active() && popupReads_.pending());
+    deferredRunning_ = false;
+    if (again) scheduleDeferred();
+}
+
+void TextService::requestPopup(bool contentChanged) {
+    if (!activated_ || !threadFocused_ || !focusContext_ || !page_) {
+        invalidatePopup(activated_ && threadFocused_);
+        return;
+    }
+    if (popupReads_.request(popupRevision_, contentChanged)) scheduleDeferred();
+}
+
+void TextService::invalidatePopup(bool animate) {
+    ++popupRevision_;
+    popupReads_.cancel();
+    popupResult_.reset();
+    hideRequested_ = true;
+    hideAnimated_ = animate;
+    commitAnimation_ = false;
+    scheduleDeferred();
+}
+
+bool TextService::popupCurrent(const PopupRequest &request) const {
+    return activated_ && threadFocused_ && request.epoch == activationEpoch_ &&
+           request.focusGeneration == focusGeneration_ && request.ticket.generation == popupRevision_ &&
+           request.context.Get() == focusContext_.Get() && popupReads_.current(request.ticket);
+}
+
+bool TextService::popupInteractive() const {
+    return activated_ && threadFocused_ && publishedEpoch_ == activationEpoch_ &&
+           publishedFocus_ == focusGeneration_ && publishedRevision_ == popupRevision_;
+}
+
+void TextService::readPopup() {
+    if (!activated_ || !threadFocused_ || !page_ || !focusContext_) {
+        popupReads_.cancel();
+        return;
+    }
+    const auto ticket = popupReads_.begin();
+    if (!ticket) return;
+    auto request = std::make_shared<PopupRequest>();
+    request->ticket = *ticket;
+    request->context = focusContext_;
+    request->clientId = clientId_;
+    request->epoch = activationEpoch_;
+    request->focusGeneration = focusGeneration_;
+    request->page = *page_;
+    request->restoring = popupRestorePending_;
+    {
+        CoreScope lock(*this);
+        const auto &config = EngineHost::instance().config();
+        request->style = config.candidateStyle();
+        request->accent = config.value("SettingsAccent");
+        request->theme = config.value("SettingsTheme");
+    }
+    ComPtr<TextService> self(this);
+    HRESULT result = E_FAIL;
+    const HRESULT hr = EditSession::run(request->context.Get(), request->clientId, TF_ES_ASYNC | TF_ES_READ,
+        [self, request](TfEditCookie ec) {
+            CallbackScope scope(*self.Get());
+            if (request->completed) return S_OK;
+            request->completed = true;
+            if (dispatchScopeDepth > 1) {
+                if (self->popupReads_.finish(request->ticket)) self->requestPopup(true);
+                self->scheduleDeferred();
+                return S_OK;
+            }
+            if (self->popupCurrent(*request)) self->updateWindow(ec, request);
+            if (!self->popupResult_ || self->popupResult_->request != request) {
+                self->popupReads_.finish(request->ticket);
+                self->scheduleDeferred();
+            }
+            return S_OK;
+        }, &result);
+    if (FAILED(hr) || FAILED(result)) {
+        log(L"TSF popup read failed: " + std::to_wstring(FAILED(hr) ? hr : result));
+        request->completed = true;
+        if (popupReads_.finish(request->ticket)) {
+            if (request->epoch == activationEpoch_ && request->ticket.generation == popupRevision_) {
+                hideRequested_ = true;
+                hideAnimated_ = false;
+            }
+            scheduleDeferred();
+        }
+    }
+}
+
+void TextService::publishPopup() {
+    if (!popupResult_) return;
+    auto result = std::move(*popupResult_);
+    popupResult_.reset();
+    const auto &request = *result.request;
+    if (popupCurrent(request) && window_) {
+        if (result.discardPage) {
+            page_.reset();
+            pageDirty_ = false;
+            popupRestorePending_ = false;
+        }
+        if (result.valid) {
+            popupRestorePending_ = false;
+            anchor_ = result.anchor;
+            anchorView_ = result.view;
+            anchorValid_ = true;
+            anchorUpdatedAt_ = result.updatedAt;
+            window_->show(request.page, result.anchor, request.style, request.accent, request.theme);
+            publishedEpoch_ = request.epoch;
+            publishedFocus_ = request.focusGeneration;
+            publishedRevision_ = request.ticket.generation;
+        } else {
+            anchor_ = RECT{};
+            anchorView_.Reset();
+            anchorValid_ = false;
+            anchorUpdatedAt_ = 0;
+            window_->hide();
+        }
+    }
+    popupReads_.finish(request.ticket);
+}
+
+void TextService::drainEdits() {
+    if (drainingEdits_) return;
+    const auto batch = editQueue_.begin();
+    if (!batch) return;
+    drainingEdits_ = true;
+    ComPtr<TextService> self(this);
+    HRESULT result = E_FAIL;
+    auto claimed = std::make_shared<bool>(false);
+    const HRESULT hr = EditSession::run(
+        batch->context.Get(), batch->clientId, TF_ES_ASYNC | TF_ES_READWRITE,
+        [self, batch, claimed](TfEditCookie ec) {
+            CallbackScope scope(*self.Get());
+            if (*claimed || batch->completed) return S_OK;
+            *claimed = true;
+            if (dispatchScopeDepth > 1) {
+                self->editQueue_.retry(batch);
+                self->scheduleDeferred();
+                return S_OK;
+            }
+            const uint64_t previousEpoch = self->applyingEpoch_;
+            self->applyingEpoch_ = batch->epoch;
+            const HRESULT applied = batch->cancelled ? S_OK : self->applyOps(ec, batch);
+            self->applyingEpoch_ = previousEpoch;
+            if (SUCCEEDED(applied) && batch->persistAfter) {
+                CoreScope lock(*self.Get());
+                auto &host = EngineHost::instance();
+                host.save();
+                host.flushStats();
+            }
+            if (FAILED(applied)) {
+                if (self->composition_ && self->compositionEpoch_ == batch->epoch &&
+                    sameObject(self->compositionContext_.Get(), batch->context.Get())) {
+                    self->finishingComposition_ = true;
+                    const HRESULT ended = self->composition_->EndComposition(ec);
+                    self->finishingComposition_ = false;
+                    if (SUCCEEDED(ended)) {
+                        self->composition_.Reset();
+                        self->compositionContext_.Reset();
+                    }
+                }
+                self->editFailed(batch, applied);
+            }
+            batch->completed = true;
+            self->editQueue_.complete(batch);
+            self->scheduleDeferred();
+            return applied;
+        }, &result);
+    if (!*claimed && !batch->completed && (FAILED(hr) || FAILED(result))) {
+        *claimed = true;
+        batch->completed = true;
+        editQueue_.complete(batch);
+        editFailed(batch, FAILED(hr) ? hr : result);
+        scheduleDeferred();
+    }
+    drainingEdits_ = false;
+}
+
+void TextService::editFailed(const std::shared_ptr<EditBatch> &batch, HRESULT result) {
+    CoreScope lock(*this);
+    ITfContext *context = batch->context.Get();
+    log(L"TSF edit failed; pending edits cancelled without replay, HRESULT=" + std::to_wstring(result));
+    editQueue_.discard([context, epoch = batch->epoch](const EditBatch &entry) {
+        return entry.epoch == epoch && sameObject(entry.context.Get(), context);
+    });
+    if (batch->epoch == activationEpoch_ && sameObject(context, focusContext_.Get()) && composer_) {
+        composer_->cancel();
+        ops_.clear();
+        page_.reset();
+        pageDirty_ = false;
+        lastInserted_ = 0;
+        around_ = Surroundings{};
+        pendingDown_.reset();
+        handledUp_.reset();
+        EngineHost::instance().voice().cancel(this);
+        ops_.clear();
+        invalidatePopup();
+    }
+    if (composition_ && compositionEpoch_ == batch->epoch && sameObject(compositionContext_.Get(), context)) {
+        abandonComposition_ = true;
+        if (batch->epoch != activationEpoch_ || !sameObject(context, focusContext_.Get())) {
+            log(L"TSF failed inactive composition detached locally; its owner retains the existing text");
+            composition_.Reset();
+            compositionContext_.Reset();
+            abandonComposition_ = false;
+        }
+    }
+}
+
+HRESULT TextService::applyOps(TfEditCookie ec, const std::shared_ptr<EditBatch> &batch) {
+    ITfContext *context = batch->context.Get();
+    if (composition_ && (compositionEpoch_ != batch->epoch || !sameObject(compositionContext_.Get(), context))) {
+        if (!abandonComposition_) return E_UNEXPECTED;
+        log(L"TSF failed old composition detached locally; its owner retains the existing text");
+        composition_.Reset();
+        compositionContext_.Reset();
+        abandonComposition_ = false;
+    }
+    if (composition_ && abandonComposition_) {
+        finishingComposition_ = true;
+        const HRESULT hr = composition_->EndComposition(ec);
+        finishingComposition_ = false;
+        if (FAILED(hr)) return hr;
+        composition_.Reset();
+        compositionContext_.Reset();
+        abandonComposition_ = false;
+    }
+    bool inserted = false;
+    for (const Op &op : batch->ops) {
+        if (batch->cancelled) return S_OK;
+        HRESULT hr = E_FAIL;
+        switch (op.kind) {
+        case Op::Kind::Insert: hr = commitText(ec, context, op.text); break;
+        case Op::Kind::Mark: hr = setComposition(ec, context, op.text, op.value); break;
+        case Op::Kind::MoveCaret: hr = applyCaretMove(ec, context, op.value); break;
+        case Op::Kind::DeletePair: hr = applyDeletePair(ec, context, op.previous, op.next); break;
+        }
+        if (FAILED(hr)) return hr;
+        if (op.kind == Op::Kind::Insert) {
+            inserted = inserted || (!op.text.empty() && !op.sensitive);
+            CoreScope lock(*this);
+            if (op.hasStats) EngineHost::instance().recordCommit(narrow(op.text), op.source, op.scheme,
+                                                                op.candidateIndex, op.sensitive);
+            if (op.learned) EngineHost::instance().didCommit();
+        }
+    }
+    if (batch->epoch == activationEpoch_ &&
+        canUpdatePopup(threadFocused_, batch->cancelled, batch->generation == focusGeneration_,
+                       sameObject(context, focusContext_.Get()))) {
+        if (inserted && !terminating_) commitAnimation_ = true;
+        requestPopup(false);
+    }
+    return S_OK;
+}
+
+HRESULT TextService::startComposition(TfEditCookie ec, ITfContext *context) {
     ComPtr<ITfInsertAtSelection> insert;
     ComPtr<ITfContextComposition> contextComposition;
-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&insert))) ||
-        FAILED(context->QueryInterface(IID_PPV_ARGS(&contextComposition)))) {
-        return false;
-    }
+    HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&insert));
+    if (FAILED(hr)) return hr;
+    hr = context->QueryInterface(IID_PPV_ARGS(&contextComposition));
+    if (FAILED(hr)) return hr;
     ComPtr<ITfRange> range;
-    if (FAILED(insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &range)) || !range) {
-        return false;
-    }
+    hr = insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &range);
+    if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
     ComPtr<ITfComposition> composition;
-    if (FAILED(contextComposition->StartComposition(ec, range.Get(), static_cast<ITfCompositionSink *>(this),
-                                                     &composition)) ||
-        !composition) {
-        return false;
-    }
+    hr = contextComposition->StartComposition(ec, range.Get(), static_cast<ITfCompositionSink *>(this), &composition);
+    if (FAILED(hr) || !composition) return FAILED(hr) ? hr : E_FAIL;
     composition_ = composition;
     compositionContext_ = context;
-    setSelection(ec, context, range.Get());
-    return true;
+    compositionEpoch_ = applyingEpoch_;
+    return setSelection(ec, context, range.Get());
 }
 
-void TextService::commitText(TfEditCookie ec, ITfContext *context, const std::wstring &text) {
-    if (!composition_ && !startComposition(ec, context)) {
-        // 应用不让开组字：直接插在光标处
+HRESULT TextService::commitText(TfEditCookie ec, ITfContext *context, const std::wstring &text) {
+    if (!composition_ && FAILED(startComposition(ec, context))) {
+        if (composition_) return E_FAIL;
         ComPtr<ITfInsertAtSelection> insert;
         ComPtr<ITfRange> range;
-        if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&insert))) &&
-            SUCCEEDED(insert->InsertTextAtSelection(ec, 0, text.c_str(), static_cast<LONG>(text.size()), &range)) &&
-            range) {
-            range->Collapse(ec, TF_ANCHOR_END);
-            setSelection(ec, context, range.Get());
-        }
-        return;
+        HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&insert));
+        if (FAILED(hr)) return hr;
+        hr = insert->InsertTextAtSelection(ec, 0, text.c_str(), static_cast<LONG>(text.size()), &range);
+        if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
+        hr = range->Collapse(ec, TF_ANCHOR_END);
+        return FAILED(hr) ? hr : setSelection(ec, context, range.Get());
     }
+    if (!sameObject(compositionContext_.Get(), context)) return E_UNEXPECTED;
     ComPtr<ITfRange> range;
-    if (FAILED(composition_->GetRange(&range)) || !range) {
-        return;
-    }
-    range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+    HRESULT hr = composition_->GetRange(&range);
+    if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
+    hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+    if (FAILED(hr)) return hr;
     setAttribute(ec, context, range.Get(), false);
-    range->Collapse(ec, TF_ANCHOR_END);
-    setSelection(ec, context, range.Get());
+    hr = range->Collapse(ec, TF_ANCHOR_END);
+    if (FAILED(hr)) return hr;
+    hr = setSelection(ec, context, range.Get());
+    if (FAILED(hr)) return hr;
     if (!terminating_) {
-        composition_->EndComposition(ec);
+        finishingComposition_ = true;
+        hr = composition_->EndComposition(ec);
+        finishingComposition_ = false;
+        if (FAILED(hr)) return hr;
     }
     composition_.Reset();
     compositionContext_.Reset();
+    return S_OK;
 }
 
-void TextService::setComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text, int cursor) {
+HRESULT TextService::setComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text, int cursor) {
     if (text.empty()) {
-        if (composition_) {
-            ComPtr<ITfRange> range;
-            if (SUCCEEDED(composition_->GetRange(&range)) && range) {
-                range->SetText(ec, 0, L"", 0);
-            }
-            if (!terminating_) {
-                composition_->EndComposition(ec);
-            }
-            composition_.Reset();
-            compositionContext_.Reset();
+        if (!composition_) return S_OK;
+        if (!sameObject(compositionContext_.Get(), context)) return E_UNEXPECTED;
+        ComPtr<ITfRange> range;
+        HRESULT hr = composition_->GetRange(&range);
+        if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
+        hr = range->SetText(ec, 0, L"", 0);
+        if (FAILED(hr)) return hr;
+        if (!terminating_) {
+            finishingComposition_ = true;
+            hr = composition_->EndComposition(ec);
+            finishingComposition_ = false;
+            if (FAILED(hr)) return hr;
         }
-        return;
+        composition_.Reset();
+        compositionContext_.Reset();
+        return S_OK;
     }
-    if (terminating_) {
-        return;
+    if (terminating_) return E_UNEXPECTED;
+    const bool started = !composition_;
+    if (started) {
+        const HRESULT hr = startComposition(ec, context);
+        if (FAILED(hr)) return hr;
     }
-    if (!composition_ && !startComposition(ec, context)) {
-        return;
-    }
+    if (!sameObject(compositionContext_.Get(), context)) return E_UNEXPECTED;
     ComPtr<ITfRange> range;
-    if (FAILED(composition_->GetRange(&range)) || !range) {
-        return;
+    HRESULT hr = composition_->GetRange(&range);
+    if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
+    const bool changed = !sameCompositionText(ec, range.Get(), text);
+    if (changed) {
+        hr = range->SetText(ec, TF_ST_CORRECTION, text.c_str(), static_cast<LONG>(text.size()));
+        if (FAILED(hr)) return hr;
     }
-    range->SetText(ec, TF_ST_CORRECTION, text.c_str(), static_cast<LONG>(text.size()));
-    setAttribute(ec, context, range.Get(), true);
-    // 光标放在编辑区里会话说的位置
+    if (started || changed) setAttribute(ec, context, range.Get(), true);
     ComPtr<ITfRange> caret;
-    if (SUCCEEDED(range->Clone(&caret))) {
-        caret->Collapse(ec, TF_ANCHOR_START);
+    hr = range->Clone(&caret);
+    if (FAILED(hr) || !caret) return FAILED(hr) ? hr : E_FAIL;
+    hr = caret->Collapse(ec, TF_ANCHOR_START);
+    if (FAILED(hr)) return hr;
+    const int at = std::clamp(cursor, 0, static_cast<int>(text.size()));
+    LONG moved = 0;
+    hr = caret->ShiftEnd(ec, at, &moved, nullptr);
+    if (FAILED(hr) || moved != at) return FAILED(hr) ? hr : E_FAIL;
+    hr = caret->Collapse(ec, TF_ANCHOR_END);
+    return FAILED(hr) ? hr : setSelection(ec, context, caret.Get());
+}
+
+HRESULT TextService::applyCaretMove(TfEditCookie ec, ITfContext *context, int delta) {
+    ComPtr<ITfRange> range = selectionRange(ec, context);
+    if (!range) return E_FAIL;
+    HRESULT hr = range->Collapse(ec, delta < 0 ? TF_ANCHOR_START : TF_ANCHOR_END);
+    if (FAILED(hr)) return hr;
+    for (int remaining = delta; remaining != 0; remaining += delta < 0 ? 1 : -1) {
+        std::u16string adjacent;
+        hr = adjacentText(ec, range.Get(), delta < 0, adjacent);
+        if (FAILED(hr)) return hr;
+        const LONG units = delta < 0 ? -lastUtf16Width(adjacent) : firstUtf16Width(adjacent);
+        if (units == 0) return E_FAIL;
         LONG moved = 0;
-        caret->ShiftEnd(ec, cursor, &moved, nullptr);
-        caret->Collapse(ec, TF_ANCHOR_END);
-        setSelection(ec, context, caret.Get());
+        hr = delta < 0 ? range->ShiftStart(ec, units, &moved, nullptr) : range->ShiftEnd(ec, units, &moved, nullptr);
+        if (FAILED(hr) || moved != units) return FAILED(hr) ? hr : E_FAIL;
+        hr = range->Collapse(ec, delta < 0 ? TF_ANCHOR_START : TF_ANCHOR_END);
+        if (FAILED(hr)) return hr;
     }
+    return setSelection(ec, context, range.Get());
 }
 
-void TextService::applyCaretMove(TfEditCookie ec, ITfContext *context, int delta) {
+HRESULT TextService::applyDeletePair(TfEditCookie ec, ITfContext *context, uint32_t previous, uint32_t next) {
     ComPtr<ITfRange> range = selectionRange(ec, context);
-    if (!range) {
-        return;
-    }
+    if (!range) return E_FAIL;
+    BOOL empty = FALSE;
+    HRESULT hr = range->IsEmpty(ec, &empty);
+    if (FAILED(hr) || !empty) return FAILED(hr) ? hr : E_FAIL;
+    std::u16string before, after;
+    hr = adjacentText(ec, range.Get(), true, before);
+    if (FAILED(hr)) return hr;
+    hr = adjacentText(ec, range.Get(), false, after);
+    if (FAILED(hr)) return hr;
+    if (lastUtf16Scalar(before) != previous || firstUtf16Scalar(after) != next || before.empty() || after.empty()) return E_FAIL;
     LONG moved = 0;
-    if (delta < 0) {
-        range->Collapse(ec, TF_ANCHOR_START);
-        range->ShiftStart(ec, delta, &moved, nullptr);
-        range->Collapse(ec, TF_ANCHOR_START);
-    } else {
-        range->Collapse(ec, TF_ANCHOR_END);
-        range->ShiftEnd(ec, delta, &moved, nullptr);
-        range->Collapse(ec, TF_ANCHOR_END);
-    }
-    setSelection(ec, context, range.Get());
-}
-
-void TextService::applyDeletePair(TfEditCookie ec, ITfContext *context) {
-    ComPtr<ITfRange> range = selectionRange(ec, context);
-    if (!range) {
-        return;
-    }
-    LONG moved = 0;
-    range->ShiftStart(ec, -1, &moved, nullptr);
-    range->ShiftEnd(ec, 1, &moved, nullptr);
-    range->SetText(ec, 0, L"", 0);
+    const LONG left = -lastUtf16Width(before), right = firstUtf16Width(after);
+    hr = range->ShiftStart(ec, left, &moved, nullptr);
+    if (FAILED(hr) || moved != left) return FAILED(hr) ? hr : E_FAIL;
+    hr = range->ShiftEnd(ec, right, &moved, nullptr);
+    if (FAILED(hr) || moved != right) return FAILED(hr) ? hr : E_FAIL;
+    hr = range->SetText(ec, 0, L"", 0);
+    if (FAILED(hr)) return hr;
+    hr = range->Collapse(ec, TF_ANCHOR_START);
+    return FAILED(hr) ? hr : setSelection(ec, context, range.Get());
 }
 
 void TextService::setAttribute(TfEditCookie ec, ITfContext *context, ITfRange *range, bool on) {
@@ -986,112 +1489,196 @@ void TextService::setAttribute(TfEditCookie ec, ITfContext *context, ITfRange *r
         return;
     }
     if (!on) {
-        property->Clear(ec, range);
+        const HRESULT hr = property->Clear(ec, range);
+        if (FAILED(hr)) log(L"TSF optional display attribute clear failed: " + std::to_wstring(hr));
         return;
     }
     VARIANT value;
     VariantInit(&value);
     value.vt = VT_I4;
     value.lVal = static_cast<LONG>(inputAttribute_);
-    property->SetValue(ec, range, &value);
+    const HRESULT hr = property->SetValue(ec, range, &value);
+    if (FAILED(hr)) log(L"TSF optional display attribute update failed: " + std::to_wstring(hr));
 }
 
-void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
-    pageDirty_ = false;
-    if (!window_) {
-        return;
-    }
-    if (!page_) {
-        window_->hide();
-        return;
-    }
-    // 问应用编辑区（没有编辑区时是光标）在屏幕的哪里
-    ComPtr<ITfRange> range;
-    if (composition_) {
-        composition_->GetRange(&range);
-    } else {
-        range = selectionRange(ec, context);
-    }
-    ComPtr<ITfContextView> view;
-    RECT rect{};
-    BOOL clipped = FALSE;
-    if (range && SUCCEEDED(context->GetActiveView(&view)) && view &&
-        SUCCEEDED(view->GetTextExt(ec, range.Get(), &rect, &clipped)) && (rect.bottom > rect.top || rect.right > rect.left)) {
-        anchor_ = rect;
-    } else {
-        // 应用说不出（还没排好版）：用系统的光标位置，再不然用上一次的位置
-        GUITHREADINFO info{};
-        info.cbSize = sizeof info;
-        if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret) {
-            POINT topLeft{info.rcCaret.left, info.rcCaret.top};
-            POINT bottomRight{info.rcCaret.right, info.rcCaret.bottom};
-            ClientToScreen(info.hwndCaret, &topLeft);
-            ClientToScreen(info.hwndCaret, &bottomRight);
-            anchor_ = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+void TextService::updateWindow(TfEditCookie ec, const std::shared_ptr<PopupRequest> &request) {
+    ThreadDpiScope dpiScope;
+    if (!popupCurrent(*request)) return;
+    PopupResult result;
+    result.request = request;
+    if (request->restoring) {
+        Surroundings scope;
+        const auto selection = selectionRange(ec, request->context.Get());
+        if (selection) readInputScope(ec, request->context.Get(), selection.Get(), scope);
+        if (!popupCurrent(*request)) return;
+        if (!scope.scopeKnown || scope.password) {
+            result.discardPage = true;
+            popupResult_ = std::move(result);
+            scheduleDeferred();
+            return;
         }
     }
-    window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+    ComPtr<ITfRange> range;
+    if (composition_ && compositionEpoch_ == request->epoch &&
+        sameObject(compositionContext_.Get(), request->context.Get())) {
+        composition_->GetRange(&range);
+    } else {
+        range = selectionRange(ec, request->context.Get());
+    }
+    RECT rect{};
+    BOOL clipped = FALSE;
+    HRESULT textExt = E_FAIL;
+    if (range && SUCCEEDED(request->context->GetActiveView(&result.view)) && result.view) {
+        textExt = result.view->GetTextExt(ec, range.Get(), &rect, &clipped);
+    }
+    if (!popupCurrent(*request)) return;
+    const bool hasExtent = rect.bottom > rect.top || rect.right > rect.left;
+    if (SUCCEEDED(textExt) && hasExtent) {
+        result.anchor = rect;
+        result.valid = true;
+        result.updatedAt = GetTickCount64();
+    } else {
+        GUITHREADINFO info{};
+        info.cbSize = sizeof info;
+        HWND viewWindow = nullptr;
+        if (result.view) result.view->GetWnd(&viewWindow);
+        if (viewWindow && GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret &&
+            (info.hwndCaret == viewWindow || IsChild(viewWindow, info.hwndCaret))) {
+            POINT topLeft{info.rcCaret.left, info.rcCaret.top};
+            POINT bottomRight{info.rcCaret.right, info.rcCaret.bottom};
+            if (ClientToScreen(info.hwndCaret, &topLeft) && ClientToScreen(info.hwndCaret, &bottomRight) &&
+                (bottomRight.y > topLeft.y || bottomRight.x > topLeft.x)) {
+                result.anchor = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+                result.valid = true;
+                result.updatedAt = GetTickCount64();
+            }
+        }
+        if (!result.valid && popupLayoutMayRecover(textExt == TF_E_NOLAYOUT, SUCCEEDED(textExt), hasExtent) &&
+            popupAnchorIsRecent(anchorValid_, GetTickCount64(), anchorUpdatedAt_, 500) &&
+            sameObject(anchorView_.Get(), result.view.Get())) {
+            result.anchor = anchor_;
+            result.valid = true;
+            result.updatedAt = anchorUpdatedAt_;
+        }
+    }
+    if (!popupCurrent(*request)) return;
+    popupResult_ = std::move(result);
+    scheduleDeferred();
 }
 
 // ---------------------------------------------------------------- 组字被打断、换输入框
 
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ec, ITfComposition *composition) {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
-    if (!composition_ || !composer_) {
+    CallbackScope scope(*this);
+    if (finishingComposition_ || !sameObject(composition_.Get(), composition)) return S_OK;
+    ComPtr<ITfContext> context = compositionContext_;
+    const uint64_t epoch = compositionEpoch_;
+    editQueue_.discard([&context, epoch](const EditBatch &batch) {
+        return batch.epoch == epoch && sameObject(batch.context.Get(), context.Get());
+    });
+    HRESULT result = S_OK;
+    if (epoch == activationEpoch_ && composer_ && sameObject(context.Get(), focusContext_.Get())) {
+        auto batch = std::make_shared<EditBatch>();
+        batch->context = context;
+        batch->epoch = epoch;
+        batch->generation = focusGeneration_;
+        {
+            CoreScope lock(*this);
+            terminating_ = true;
+            composer_->commitComposition();
+            batch->ops.swap(ops_);
+        }
+        const uint64_t previousEpoch = applyingEpoch_;
+        applyingEpoch_ = epoch;
+        result = applyOps(ec, batch);
+        applyingEpoch_ = previousEpoch;
+        terminating_ = false;
+        if (FAILED(result)) editFailed(batch, result);
+    }
+    if (sameObject(composition_.Get(), composition)) {
         composition_.Reset();
         compositionContext_.Reset();
-        return S_OK;
+        abandonComposition_ = false;
     }
-    // 应用结束了组字（点了别处、换了输入框）：打的字母原样上屏（和 macOS 一样），这时只能改组字里的字
-    ComPtr<ITfContext> context = compositionContext_;
-    terminating_ = true;
+    if (epoch == activationEpoch_) invalidatePopup();
+    scheduleDeferred();
+    return result;
+}
+
+void TextService::endComposition() {
+    if (!composer_) return;
+    ComPtr<ITfContext> context = focusContext_;
     composer_->commitComposition();
-    if (context) {
-        applyOps(ec, context.Get());
+    flush(context.Get());
+    if (window_) window_->killTimer(kTranslateTimer);
+    page_.reset();
+    pageDirty_ = false;
+    invalidatePopup();
+}
+
+STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr *focus, ITfDocumentMgr *) {
+    CoreScope lock(*this);
+    const uint64_t focusSession = ++focusSession_;
+    const uint64_t epoch = activationEpoch_;
+    const auto callbackCurrent = [&] {
+        return activated_ && focusSession == focusSession_ && epoch == activationEpoch_;
+    };
+    if (!callbackCurrent()) return S_OK;
+    ComPtr<ITfContext> next;
+    if (focus) {
+        focus->GetTop(&next);
+        if (!callbackCurrent()) return S_OK;
     }
-    terminating_ = false;
-    ops_.clear();
-    composition_.Reset();
-    compositionContext_.Reset();
-    (void)composition;
-    if (window_) {
-        window_->hide();
+    const bool matches = sameObject(next.Get(), focusContext_.Get());
+    if (!callbackCurrent()) return S_OK;
+    if (!matches) {
+        EngineHost::instance().voice().cancel(this);
+        if (!callbackCurrent()) return S_OK;
+        endComposition();
+        if (!callbackCurrent()) return S_OK;
+        setFocusContext(next.Get());
+        if (!callbackCurrent()) return S_OK;
+    }
+    around_ = Surroundings{};
+    lastInserted_ = 0;
+    sampleClipboardPending_ = next != nullptr;
+    sampleClipboardReady_ = false;
+    const HWND window = focus ? topLevelWindow(focus) : nullptr;
+    if (!callbackCurrent()) return S_OK;
+    if (focus) noteWindow(window, false);
+    return S_OK;
+}
+
+STDMETHODIMP TextService::OnPushContext(ITfContext *context) {
+    CoreScope lock(*this);
+    ComPtr<ITfDocumentMgr> focus, owner;
+    if (threadMgr_ && context && SUCCEEDED(threadMgr_->GetFocus(&focus)) && focus &&
+        SUCCEEDED(context->GetDocumentMgr(&owner)) && sameObject(focus.Get(), owner.Get())) {
+        return OnSetFocus(focus.Get(), nullptr);
     }
     return S_OK;
 }
 
-void TextService::endComposition() {
-    if (!composer_) {
-        return;
-    }
-    ComPtr<ITfContext> context = composition_ ? compositionContext_ : focusContext_;
-    composer_->commitComposition();
-    flush(context.Get());
-    if (window_) {
-        window_->killTimer(kTranslateTimer);
-        window_->hide();
-    }
-    page_.reset();
+STDMETHODIMP TextService::OnPopContext(ITfContext *context) {
+    CoreScope lock(*this);
+    if (!sameObject(context, focusContext_.Get())) return S_OK;
+    ComPtr<ITfDocumentMgr> focus;
+    if (threadMgr_) threadMgr_->GetFocus(&focus);
+    return OnSetFocus(focus.Get(), nullptr);
 }
 
-STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr *focus, ITfDocumentMgr *) {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
-    // 换了输入框：这次说的话不要了；上一个里打到一半的原样上屏，会话记的上文作废
-    EngineHost::instance().voice().cancel(this);
-    endComposition();
-    focusContext_.Reset();
-    if (focus) {
-        focus->GetTop(&focusContext_);
+STDMETHODIMP TextService::OnLayoutChange(ITfContext *context, TfLayoutCode code, ITfContextView *) {
+    CallbackScope scope(*this);
+    if (!sameObject(context, focusContext_.Get())) return S_OK;
+    if (code == TF_LC_DESTROY) {
+        anchor_ = RECT{};
+        anchorView_.Reset();
+        anchorValid_ = false;
+        anchorUpdatedAt_ = 0;
+        invalidatePopup();
+        return S_OK;
     }
-    around_ = Surroundings{};
-    lastInserted_ = 0;
-    pendingDown_.reset();
-    handledUp_.reset();
-    EngineHost::instance().sampleClipboard();
-    // 换到别的窗口：设了「默认中/英文」就定一次（WindowMode，#254；同一个窗口里换输入框不算）
-    if (focus) {
-        noteWindow(topLevelWindow(focus), false);
-    }
+    if (page_) requestPopup(false);
     return S_OK;
 }
 
@@ -1114,22 +1701,61 @@ void TextService::noteWindow(HWND window, bool appChanged) {
 }
 
 STDMETHODIMP TextService::OnSetThreadFocus() {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
-    // 从别的应用切回来：设了「默认中/英文」就定一次（WindowMode，#254）
+    CoreScope lock(*this);
+    const uint64_t focusSession = ++focusSession_;
+    const uint64_t epoch = activationEpoch_;
+    const auto callbackCurrent = [&] {
+        return activated_ && focusSession == focusSession_ && epoch == activationEpoch_;
+    };
+    if (!callbackCurrent()) return S_OK;
     ComPtr<ITfDocumentMgr> focus;
-    if (threadMgr_ && SUCCEEDED(threadMgr_->GetFocus(&focus)) && focus) {
-        noteWindow(topLevelWindow(focus.Get()), true);
+    ComPtr<ITfContext> next;
+    if (threadMgr_) {
+        const HRESULT hr = threadMgr_->GetFocus(&focus);
+        if (!callbackCurrent()) return S_OK;
+        if (SUCCEEDED(hr) && focus) {
+            focus->GetTop(&next);
+            if (!callbackCurrent()) return S_OK;
+        }
     }
+    const bool matches = sameObject(next.Get(), focusContext_.Get());
+    if (!callbackCurrent()) return S_OK;
+    if (!matches) {
+        EngineHost::instance().voice().cancel(this);
+        if (!callbackCurrent()) return S_OK;
+        endComposition();
+        if (!callbackCurrent()) return S_OK;
+        setFocusContext(next.Get());
+        if (!callbackCurrent()) return S_OK;
+    }
+    around_ = Surroundings{};
+    lastInserted_ = 0;
+    sampleClipboardPending_ = next != nullptr;
+    sampleClipboardReady_ = false;
+    threadFocused_ = true;
+    // 从别的应用切回来：设了「默认中/英文」就定一次（WindowMode，#254）
+    const HWND window = focus ? topLevelWindow(focus.Get()) : nullptr;
+    if (!callbackCurrent()) return S_OK;
+    if (focus) noteWindow(window, true);
+    if (!callbackCurrent()) return S_OK;
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+        popupRestorePending_ = true;
+        pageDirty_ = true;
+        flush(currentContext());
     }
     return S_OK;
 }
 
 STDMETHODIMP TextService::OnKillThreadFocus() {
-    if (window_) {
-        window_->hide();
-    }
+    CoreScope lock(*this);
+    ++focusSession_;
+    threadFocused_ = false;
+    around_ = Surroundings{};
+    sampleClipboardPending_ = false;
+    sampleClipboardReady_ = false;
+    EngineHost::instance().voice().cancel(this);
+    flush(currentContext());
+    invalidatePopup();
     EngineHost::instance().flushStats();
     return S_OK;
 }
@@ -1173,13 +1799,14 @@ void TextService::showModeHint() {
     CandidatePage hint;
     hint.aux = narrow(modeTooltip());
     page_ = hint;
+    ++popupRevision_;
     pageDirty_ = true;
     modeHint_ = true;
     window_->setTimer(kModeHintTimer, kModeHintMs);
 }
 
 void TextService::onTimer(UINT_PTR id) {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
+    CoreScope lock(*this);
     if (!window_) {
         return;
     }
@@ -1188,11 +1815,13 @@ void TextService::onTimer(UINT_PTR id) {
         if (modeHint_) {
             modeHint_ = false;
             page_.reset();
-            window_->hide();
+            pageDirty_ = false;
+            invalidatePopup(true);
         }
         return;
     }
     if (id == kVoiceTimer) {
+        if (!voiceAllowed()) EngineHost::instance().voice().cancel(this);
         if (!EngineHost::instance().voice().poll()) {
             window_->killTimer(kVoiceTimer);
         }
@@ -1204,7 +1833,9 @@ void TextService::onTimer(UINT_PTR id) {
             window_->killTimer(kTranslateTimer);
             return;
         }
+        readSurroundings(currentContext());
         const Composer::Mode modeBefore = composer_->mode();
+        if (!allowsTranslation() && composer_->translating()) composer_->cancel();
         const uint32_t wake = composer_->pollTranslation();
         if (composer_->mode() != modeBefore) {
             // 单按 Shift 等双击等到了时间（#253）：这时才切，任务栏和提示跟上
@@ -1242,7 +1873,7 @@ std::wstring TextService::modeTooltip() {
 }
 
 void TextService::toggleModeFromButton() {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
+    CoreScope lock(*this);
     if (!composer_) {
         return;
     }
@@ -1256,7 +1887,7 @@ void TextService::toggleModeFromButton() {
 }
 
 std::vector<TextService::MenuItem> TextService::menuItems() {
-    std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
+    CoreScope lock(*this);
     const Composer::Mode mode = composer_ ? composer_->mode() : Composer::Mode::Chinese;
     const bool translate = composer_ && composer_->translateAvailable();
     const auto update = EngineHost::instance().availableUpdate();
@@ -1299,7 +1930,7 @@ void openConfigFile() {
 
 void TextService::menuCommand(UINT id) {
     auto &host = EngineHost::instance();
-    std::lock_guard<std::recursive_mutex> lock(host.mutex());
+    CoreScope lock(*this);
     switch (id) {
     case kMenuChinese:
     case kMenuEnglish:

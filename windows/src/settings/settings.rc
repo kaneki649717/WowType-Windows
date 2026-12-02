@@ -1,2 +1,3 @@
 // 设置窗口的图标（和输入法同一个）。
 101 ICON "../../res/wowtype.ico"
+1 24 "settings.manifest"

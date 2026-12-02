@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -39,18 +40,21 @@
 #include "custom_words.h"
 #include "json.h"
 #include "look.h"
+#include "pending_clipboard.h"
 #include "stats_view.h"
 #include "translate_engine.h"
 #include "utf.h"
+#include "voice_model_install.h"
 #include "wowtype_core.h"
 #include "../win/updater.h"
+#include "../win/lexicon_pack.h"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace wowtype;
 
 // 跨设备复制粘贴的后台进程（wowtype-settings.exe --sync-agent），定义在文件后面
-void setSyncAgent(bool enabled);
+std::wstring setSyncAgent(bool enabled);
 void closeSyncAgent();
 int runSyncAgent(HINSTANCE instance);
 
@@ -109,6 +113,12 @@ constexpr int kIdSyncToken = 132;
 constexpr int kIdSyncPing = 133;
 constexpr int kIdDevlogExport = 134;
 constexpr int kIdDevlogClear = 135;
+constexpr int kIdLexiconManage = 136;
+constexpr int kIdLexiconDownload = 137;
+constexpr int kIdLexiconUse = 138;
+constexpr int kIdLexiconBuiltin = 139;
+constexpr int kIdLexiconRemove = 140;
+constexpr UINT kMessageLexiconDone = WM_APP + 8;
 /// 勾上「开发者模式」时问一句（三端一样，Linux 是 DEVLOG_WARNING）。
 constexpr wchar_t kDeveloperWarning[] =
     L"打开以后，WowType 会把你打的字明文记在这台电脑上：每次上屏的拼音、光标前的几个字、当时的候选、"
@@ -119,6 +129,7 @@ constexpr wchar_t kDeveloperWarning[] =
 constexpr UINT_PTR kTimerSyncPair = 2;
 constexpr UINT kMessageSyncPing = WM_APP + 7;
 constexpr wchar_t kSyncAgentClass[] = L"WowTypeSyncAgent";
+constexpr wchar_t kSyncReadyProperty[] = L"WowTypeSyncReady";
 constexpr wchar_t kSyncRunValue[] = L"WowTypeSync";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr ULONGLONG kTranslateTestTimeoutMs = 45000;
@@ -166,11 +177,11 @@ const std::vector<Page> &pages() {
         {L"常规", {"InputScheme", "ShuangpinScheme", "ShuangpinShowKeys", "ShuangpinAbbrev", "WubiAutoCommit", "WubiHint",
                    // 默认状态（和 Linux、macOS 设置一样，#254）：换窗口时的中 / 英、全角还是半角标点
                    "WindowMode", "PunctuationStyle", "InitialMode", "ShiftToggle", "ToggleKey", "Traditional",
-                   "Lexicon", "TypingStats", "SettingsTheme", "SettingsAccent"}},
-        {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
+                   "Lexicon", "TypingStats", "SettingsTheme", "SettingsAccent", "CandidateCornerRadius", "CandidateNumberDot"}},
+        {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "CandidateSpacing", "CandidateTextFontSize", "ArrowKeys", "PageKeysMinusEqual",
                    "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association"}},
         {L"输入", {"TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
-                   "AutoSpaceDigits", "EmojiSuggest",
+                   "AutoSpaceDigits", "EmojiSuggest", "CandidateNumberFontSize",
                    // 开发者模式排在最后：勾上要先确认，下面是导出、清空打字记录的两个按钮（docs/DEVLOG.md）
                    "DeveloperMode"}},
         {L"模糊音", {"Fuzzy", "FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL", "FuzzyAn", "FuzzyEn",
@@ -210,6 +221,11 @@ const std::map<std::string, std::wstring> &labels() {
         {"CandidateLayout", L"候选排列"},
         {"PageSize", L"每页候选个数（3–9）"},
         {"CandidateFontSize", L"候选字号（10–40）"},
+        {"CandidateSpacing", L"候选字间距（0–40）"},
+        {"CandidateTextFontSize", L"单独字体大小（0=跟随）"},
+        {"CandidateNumberFontSize", L"候选数字字号（0=自动）"},
+        {"CandidateCornerRadius", L"候选圆角（0–24）"},
+        {"CandidateNumberDot", L"候选数字后显示点"},
         {"ArrowKeys", L"打字途中方向键"},
         {"PageKeysMinusEqual", L"- = 翻页"},
         {"PageKeysBracket", L"[ ] 翻页"},
@@ -503,12 +519,15 @@ bool isLocalTranslateKey(const std::string &key) {
 /// 数字项里用下拉框选的（VoiceSilenceTimeout）：选项见 config.h，和 Linux、macOS 的设置一样
 bool isChoiceKey(const std::string &key) { return key == "VoiceSilenceTimeout"; }
 
+bool isSliderKey(const std::string &key) { return key == "CandidateCornerRadius"; }
+
 struct Row {
     const SettingDef *def;
     HWND label = nullptr;
     HWND control = nullptr;
     /// 控件下面一行说明（VoiceSilenceTimeout）
     HWND note = nullptr;
+    HWND value = nullptr;
     int page = 0;
     /// 下拉框的选项（isChoiceKey）；文件里写了别的数时下拉框多一项「其他」，选它是原来的数
     std::vector<IntChoice> choices;
@@ -536,14 +555,19 @@ public:
 private:
     static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK tabsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR self);
+    static LRESULT CALLBACK pageProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR self);
+    static LRESULT CALLBACK controlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR self);
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
     /// 换上 config 里的主题、强调色（SettingsTheme、SettingsAccent）：窗口、控件、标签、统计图的颜色
     void applyLook(const Config &config);
     void paintTabs(HWND tabs, HDC dc);
     static bool systemDark();
     void build();
-    void layout();
+    void layout(bool center = true);
     void showPage(int page);
+    void scrollPageTo(int position);
+    void updatePageScroll();
+    void revealPageControl(HWND control);
     void load();
     Config fromControls() const;
     bool save();
@@ -566,6 +590,14 @@ private:
     void importVoiceModel();
     void downloadVoiceModel();
     void downloadLocalModel();
+    void refreshLexicon();
+    void lexiconMenu();
+    void downloadLexicon();
+    void useLexicon(bool installed);
+    void removeLexicon();
+    bool saveLexicon(const std::string &path);
+    std::filesystem::path managedLexiconPath() const;
+    bool managedLexiconSelected(const std::string &path) const;
     // 「翻译引擎」：选中哪个、下面出现哪个的设置（和 Linux 的 refresh_local_translate 一样）
     void syncTranslateControls();
     void refreshTranslate();
@@ -589,11 +621,16 @@ private:
     void stopSyncPairing();
     void unpairSync();
     void pingSyncRelay();
-    HWND child(const wchar_t *cls, const wchar_t *text, DWORD style, int id);
+    HWND child(const wchar_t *cls, const wchar_t *text, DWORD style, int id, bool page = true);
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND tabs_ = nullptr;
+    HWND pageHost_ = nullptr;
+    int pageScroll_ = 0;
+    int pageScrollMax_ = 0;
+    int pageViewportHeight_ = 0;
+    int pageWheelRemainder_ = 0;
     HWND apiKeyLabel_ = nullptr;
     HWND apiKey_ = nullptr;
     HWND engineLabel_ = nullptr;
@@ -642,6 +679,8 @@ private:
     HWND voiceModel_ = nullptr;
     HWND voiceDownload_ = nullptr;
     HWND localModel_ = nullptr;
+    HWND lexiconManage_ = nullptr;
+    HWND lexiconStatus_ = nullptr;
     // 跨设备复制粘贴：配对的状态、显示配对码、输入配对码、取消配对、中转服务的访问口令、测试
     HWND syncStatus_ = nullptr;
     HWND syncHost_ = nullptr;
@@ -675,10 +714,14 @@ private:
     std::string apiKeyLoaded_;
 };
 
-HWND SettingsWindow::child(const wchar_t *cls, const wchar_t *text, DWORD style, int id) {
-    HWND h = CreateWindowExW(0, cls, text, WS_CHILD | style, 0, 0, 10, 10, hwnd_,
+HWND SettingsWindow::child(const wchar_t *cls, const wchar_t *text, DWORD style, int id, bool page) {
+    const HWND parent = page && pageHost_ ? pageHost_ : hwnd_;
+    HWND h = CreateWindowExW(0, cls, text, WS_CHILD | style, 0, 0, 10, 10, parent,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
     SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    if (parent == pageHost_) {
+        SetWindowSubclass(h, controlProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    }
     return h;
 }
 
@@ -702,6 +745,7 @@ bool SettingsWindow::create(HINSTANCE instance) {
     font_ = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     build();
+    if (!pageHost_) return false;
     load();
     layout();
     applyLook(fromControls());
@@ -721,6 +765,11 @@ void SettingsWindow::build() {
         item.pszText = const_cast<wchar_t *>(pages()[i].title);
         SendMessageW(tabs_, TCM_INSERTITEMW, i, reinterpret_cast<LPARAM>(&item));
     }
+    pageHost_ = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"",
+                                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL | SS_NOTIFY,
+                                0, 0, 10, 10, hwnd_, nullptr, instance_, nullptr);
+    if (!pageHost_) return;
+    SetWindowSubclass(pageHost_, pageProc, 1, reinterpret_cast<DWORD_PTR>(this));
     int id = kIdFirstSetting;
     for (std::size_t p = 0; p < pages().size(); ++p) {
         for (const char *key : pages()[p].keys) {
@@ -745,6 +794,16 @@ void SettingsWindow::build() {
             Row row{def};
             row.page = static_cast<int>(p);
             const auto label = labels().count(key) ? labels().at(key) : widen(key);
+            if (isSliderKey(key)) {
+                row.label = child(L"STATIC", label.c_str(), SS_LEFT, 0);
+                row.control = child(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, id++);
+                SendMessageW(row.control, TBM_SETRANGEMIN, FALSE, def->min);
+                SendMessageW(row.control, TBM_SETRANGEMAX, FALSE, def->max);
+                SendMessageW(row.control, TBM_SETPAGESIZE, 0, 1);
+                row.value = child(L"STATIC", L"", SS_RIGHT, 0);
+                rows_.push_back(row);
+                continue;
+            }
             if (isChoiceKey(key)) {
                 // 「停顿多久自动结束」：下拉框选几个常用的值，下面一行说明（和 Linux、macOS 一样）
                 row.label = child(L"STATIC", label.c_str(), SS_LEFT, 0);
@@ -778,7 +837,18 @@ void SettingsWindow::build() {
                                     id++);
                 break;
             }
+            if (std::string(key) == "CandidateTextFontSize") {
+                row.note = child(L"STATIC",
+                    L"原候选字号控制框布局；此项只改候选文字，0 表示跟随。\n"
+                    L"字号过大时自动限制在框内，候选框大小和布局不变。", SS_LEFT, 0);
+            } else if (std::string(key) == "CandidateNumberFontSize") {
+                row.note = child(L"STATIC", L"0 自动使用候选字号的 72%；独立字号过大时适配数字区域。", SS_LEFT, 0);
+            }
             rows_.push_back(row);
+            if (std::string(key) == "Lexicon") {
+                lexiconManage_ = child(L"BUTTON", L"管理…", BS_PUSHBUTTON | WS_TABSTOP, kIdLexiconManage);
+                lexiconStatus_ = child(L"STATIC", L"", SS_LEFT, 0);
+            }
         }
     }
     // 哔哩哔哩：模型、隐私说明、测试连接（和 Linux 的 build_bilibili_translate 一样）
@@ -862,13 +932,13 @@ void SettingsWindow::build() {
     devlogClear_ = child(L"BUTTON", L"清空打字记录", BS_PUSHBUTTON | WS_TABSTOP, kIdDevlogClear);
     voiceModel_ = child(L"BUTTON", L"导入语音模型（含 .xnet 和 dict.decoder.utf8.txt 的文件夹）…",
                         BS_PUSHBUTTON | WS_TABSTOP, kIdVoiceModel);
-    dataDirButton_ = child(L"BUTTON", L"打开数据目录", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdDataDir);
-    status_ = child(L"STATIC", L"", SS_LEFT | WS_VISIBLE, 0);
-    save_ = child(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdSave);
-    close_ = child(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdClose);
+    dataDirButton_ = child(L"BUTTON", L"打开数据目录", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdDataDir, false);
+    status_ = child(L"STATIC", L"", SS_LEFT | WS_VISIBLE, 0, false);
+    save_ = child(L"BUTTON", L"保存", BS_DEFPUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdSave, false);
+    close_ = child(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdClose, false);
 }
 
-void SettingsWindow::layout() {
+void SettingsWindow::layout(bool center) {
     const int width = scale(560);
     const int margin = scale(12);
     const int rowHeight = scale(30);
@@ -908,7 +978,12 @@ void SettingsWindow::layout() {
             bottom = std::max(bottom, at + rowHeight);
             continue;
         }
-        if (row.label) {
+        if (isSliderKey(row.def->key)) {
+            MoveWindow(row.label, margin * 2, at + scale(4), scale(250), scale(22), FALSE);
+            MoveWindow(row.control, margin * 2 + scale(260), at,
+                       width - margin * 4 - scale(260) - scale(64), scale(24), FALSE);
+            MoveWindow(row.value, width - margin * 2 - scale(60), at + scale(4), scale(60), scale(22), FALSE);
+        } else if (row.label) {
             MoveWindow(row.label, margin * 2, at + scale(4), scale(250), scale(22), FALSE);
             const bool combo = row.def->type == SettingType::Enum || !row.choices.empty();
             const int height = combo ? scale(300) : scale(24);
@@ -917,9 +992,19 @@ void SettingsWindow::layout() {
             MoveWindow(row.control, margin * 2, at, width - margin * 4, scale(24), FALSE);
         }
         at += rowHeight;
+        if (std::string(row.def->key) == "Lexicon") {
+            const int right = width - margin * 2;
+            MoveWindow(row.control, margin * 2 + scale(260), at - rowHeight,
+                       width - margin * 4 - scale(260) - scale(70), scale(24), FALSE);
+            MoveWindow(lexiconManage_, right - scale(64), at - rowHeight - scale(1), scale(64), scale(26), FALSE);
+            MoveWindow(lexiconStatus_, margin * 2, at, width - margin * 4, scale(20), FALSE);
+            at += scale(24);
+        }
         if (row.note) {
-            MoveWindow(row.note, margin * 2, at, width - margin * 4, scale(48), FALSE);
-            at += scale(52);
+            const int noteHeight = scale(std::string(row.def->key) == "CandidateTextFontSize" ||
+                                         std::string(row.def->key) == "CandidateNumberFontSize" ? 40 : 48);
+            MoveWindow(row.note, margin * 2, at, width - margin * 4, noteHeight, FALSE);
+            at += noteHeight + scale(4);
         }
         bottom = std::max(bottom, at);
     }
@@ -967,12 +1052,21 @@ void SettingsWindow::layout() {
         y[translatePage] = std::max({local, bili, custom});
         bottom = std::max(bottom, y[translatePage]);
     }
+    {
+        const auto page = static_cast<std::size_t>(pageNamed(L"常规"));
+        const int buttonWidth = (width - margin * 4 - scale(8)) / 2;
+        MoveWindow(updateCheck_, margin * 2, y[page] + scale(6), buttonWidth, scale(28), FALSE);
+        MoveWindow(updateInstall_, margin * 2 + buttonWidth + scale(8), y[page] + scale(6),
+                   buttonWidth, scale(28), FALSE);
+        y[page] += rowHeight + scale(6);
+        bottom = std::max(bottom, y[page]);
+    }
     // 输入页、语音页最后各有一个导入模型的按钮
     using ButtonOnPage = std::pair<HWND, const wchar_t *>;
     for (const auto &[button, title] :
          {ButtonOnPage{nnlm_, L"输入"}, ButtonOnPage{devlogExport_, L"输入"}, ButtonOnPage{devlogClear_, L"输入"},
           ButtonOnPage{voiceDownload_, L"语音"}, ButtonOnPage{voiceModel_, L"语音"},
-          ButtonOnPage{updateCheck_, L"常规"}, ButtonOnPage{updateInstall_, L"常规"}, ButtonOnPage{diagnostics_, L"常规"}}) {
+          ButtonOnPage{diagnostics_, L"常规"}}) {
         const auto page = static_cast<std::size_t>(pageNamed(title));
         MoveWindow(button, margin * 2, y[page] + scale(6), width - margin * 4, scale(28), FALSE);
         y[page] += rowHeight + scale(6);
@@ -1022,11 +1116,38 @@ void SettingsWindow::layout() {
     MoveWindow(statsChart_, margin * 2, top + textHeight + scale(8), inner, buttonRow - top - textHeight - scale(16), FALSE);
     MoveWindow(statsRefresh_, margin * 2, buttonRow, scale(80), scale(26), FALSE);
     MoveWindow(statsClear_, margin * 2 + scale(88), buttonRow, scale(100), scale(26), FALSE);
-    const int tabHeight = bottom - tabTop + margin;
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &monitor.rcWork, 0);
+    }
+    const RECT work = monitor.rcWork;
+    RECT frame{0, 0, width, 0};
+    AdjustWindowRectExForDpi(&frame, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi_);
+    const int contentHeight = bottom - top + margin;
+    const int available = static_cast<int>(work.bottom - work.top) - (frame.bottom - frame.top) -
+                          top - scale(28) - 2 * margin;
+    pageViewportHeight_ = std::max(1, std::min(contentHeight, available));
+    pageScrollMax_ = std::max(0, contentHeight - pageViewportHeight_);
+    pageScroll_ = std::clamp(pageScroll_, 0, pageScrollMax_);
+    MoveWindow(pageHost_, 0, top, width, pageViewportHeight_, FALSE);
+    for (HWND h = GetWindow(pageHost_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        RECT r{};
+        GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, pageHost_, reinterpret_cast<POINT *>(&r), 2);
+        SetWindowPos(h, nullptr, r.left, r.top - top - pageScroll_, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    SCROLLINFO info{sizeof info};
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMax = contentHeight - 1;
+    info.nPage = static_cast<UINT>(pageViewportHeight_);
+    info.nPos = pageScroll_;
+    SetScrollInfo(pageHost_, SB_VERT, &info, TRUE);
     // 标签控件只当一排标签用：Windows 11 主题下它的页面底色是 #F9F9F9，和白底的控件对不上（CI 截图看出来一条条的），
     // 页面直接画在白色的窗口上
     MoveWindow(tabs_, margin, tabTop, width - margin * 2, scale(30), FALSE);
-    const int buttons = tabTop + tabHeight + margin;
+    const int buttons = top + pageViewportHeight_ + margin;
     MoveWindow(dataDirButton_, margin, buttons, scale(110), scale(28), FALSE);
     MoveWindow(status_, margin + scale(118), buttons + scale(5), width - scale(118) - margin * 2 - scale(176), scale(22), FALSE);
     MoveWindow(save_, width - margin - scale(168), buttons, scale(80), scale(28), FALSE);
@@ -1034,21 +1155,75 @@ void SettingsWindow::layout() {
     RECT r{0, 0, width, buttons + scale(28) + margin};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi_);
     // 放在屏幕（去掉任务栏）中间，整个窗口都在屏幕里
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof monitor;
-    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY), &monitor);
-    const RECT work = monitor.rcWork;
     const int windowWidth = r.right - r.left;
     const int windowHeight = r.bottom - r.top;
     const int windowX =
         std::max(static_cast<int>(work.left), static_cast<int>(work.left + (work.right - work.left - windowWidth) / 2));
     const int windowY =
         std::max(static_cast<int>(work.top), static_cast<int>(work.top + (work.bottom - work.top - windowHeight) / 2));
-    SetWindowPos(hwnd_, nullptr, windowX, windowY, windowWidth, windowHeight, SWP_NOZORDER);
+    RECT current{};
+    GetWindowRect(hwnd_, &current);
+    const int x = center ? windowX : std::clamp(static_cast<int>(current.left), static_cast<int>(work.left),
+                                               std::max(static_cast<int>(work.left), static_cast<int>(work.right) - windowWidth));
+    const int yPosition = center ? windowY : std::clamp(static_cast<int>(current.top), static_cast<int>(work.top),
+                                                      std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - windowHeight));
+    SetWindowPos(hwnd_, nullptr, x, yPosition, windowWidth, windowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    updatePageScroll();
+}
+
+void SettingsWindow::scrollPageTo(int position) {
+    position = std::clamp(position, 0, pageScrollMax_);
+    const int delta = pageScroll_ - position;
+    if (!delta) return;
+    pageScroll_ = position;
+    for (HWND h = GetWindow(pageHost_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        RECT r{};
+        GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, pageHost_, reinterpret_cast<POINT *>(&r), 2);
+        SetWindowPos(h, nullptr, r.left, r.top + delta, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    SCROLLINFO info{sizeof info};
+    info.fMask = SIF_POS;
+    info.nPos = pageScroll_;
+    SetScrollInfo(pageHost_, SB_VERT, &info, TRUE);
+    RedrawWindow(pageHost_, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void SettingsWindow::updatePageScroll() {
+    if (!pageHost_ || pageViewportHeight_ <= 0) return;
+    int contentHeight = 0;
+    for (HWND h = GetWindow(pageHost_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE)) continue;
+        RECT r{};
+        GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, pageHost_, reinterpret_cast<POINT *>(&r), 2);
+        contentHeight = std::max(contentHeight, static_cast<int>(r.bottom) + pageScroll_ + scale(12));
+    }
+    pageScrollMax_ = std::max(0, contentHeight - pageViewportHeight_);
+    scrollPageTo(pageScroll_);
+    SCROLLINFO info{sizeof info};
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMax = std::max(0, contentHeight - 1);
+    info.nPage = static_cast<UINT>(pageViewportHeight_);
+    info.nPos = pageScroll_;
+    SetScrollInfo(pageHost_, SB_VERT, &info, TRUE);
+}
+
+void SettingsWindow::revealPageControl(HWND control) {
+    if (!pageHost_ || !pageScrollMax_ || pageViewportHeight_ <= 0) return;
+    RECT r{};
+    GetWindowRect(control, &r);
+    MapWindowPoints(nullptr, pageHost_, reinterpret_cast<POINT *>(&r), 2);
+    if (r.top < 0) scrollPageTo(pageScroll_ + r.top);
+    else if (r.bottom > pageViewportHeight_) scrollPageTo(pageScroll_ + r.bottom - pageViewportHeight_);
 }
 
 void SettingsWindow::showPage(int page) {
     page_ = page;
+    scrollPageTo(0);
+    pageWheelRemainder_ = 0;
+    if (tabs_) InvalidateRect(tabs_, nullptr, FALSE);
     for (const auto &row : rows_) {
         const int show = row.page == page ? SW_SHOW : SW_HIDE;
         ShowWindow(row.control, show);
@@ -1057,6 +1232,9 @@ void SettingsWindow::showPage(int page) {
         }
         if (row.note) {
             ShowWindow(row.note, show);
+        }
+        if (row.value) {
+            ShowWindow(row.value, show);
         }
     }
     refreshTranslate();
@@ -1070,6 +1248,10 @@ void SettingsWindow::showPage(int page) {
     if (page == pageNamed(L"跨设备")) {
         refreshSync();
     }
+    for (HWND h : {lexiconManage_, lexiconStatus_}) {
+        ShowWindow(h, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
+    }
+    if (page == pageNamed(L"常规")) refreshLexicon();
     ShowWindow(diagnostics_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateCheck_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateInstall_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
@@ -1087,6 +1269,7 @@ void SettingsWindow::showPage(int page) {
     if (page == customPage()) {
         loadWords();
     }
+    updatePageScroll();
 }
 
 void SettingsWindow::load() {
@@ -1094,6 +1277,12 @@ void SettingsWindow::load() {
     base_ = text ? Config::parse(*text) : Config();
     for (const auto &row : rows_) {
         const std::string value = base_.value(row.def->key);
+        if (isSliderKey(row.def->key)) {
+            const int position = base_.number(row.def->key);
+            SendMessageW(row.control, TBM_SETPOS, TRUE, position);
+            SetWindowTextW(row.value, (std::to_wstring(position) + L" DIP").c_str());
+            continue;
+        }
         if (!row.choices.empty()) {
             // 选项以外的数（文件里写的 2000）：多一项「其他（2000 毫秒）」，上次加的先去掉
             while (SendMessageW(row.control, CB_GETCOUNT, 0, 0) > static_cast<LRESULT>(row.choices.size())) {
@@ -1136,6 +1325,7 @@ void SettingsWindow::load() {
     SetWindowTextW(syncToken_, widen(syncTokenLoaded_).c_str());
     translate_.load(base_);
     syncTranslateControls();
+    refreshLexicon();
     if (!lookApplied_.empty()) {
         applyLook(fromControls());  // 文件在别处改了主题、强调色
     }
@@ -1144,6 +1334,10 @@ void SettingsWindow::load() {
 Config SettingsWindow::fromControls() const {
     Config config = base_;
     for (const auto &row : rows_) {
+        if (isSliderKey(row.def->key)) {
+            config.setValue(row.def->key, std::to_string(static_cast<int>(SendMessageW(row.control, TBM_GETPOS, 0, 0))));
+            continue;
+        }
         if (!row.choices.empty()) {
             // 选了「其他」（最后一项）是文件里原来的数，不改
             const LRESULT i = SendMessageW(row.control, CB_GETCURSEL, 0, 0);
@@ -1214,6 +1408,7 @@ void SettingsWindow::refreshTranslate() {
         show(h, here && engine == translate::Engine::Custom);
     }
     SetWindowTextW(engineNote_, widen(translate::engines()[static_cast<std::size_t>(engine)].note).c_str());
+    updatePageScroll();
 }
 
 void SettingsWindow::testTranslate(bool bilibili) {
@@ -1349,7 +1544,11 @@ bool SettingsWindow::save() {
     // 读回来：写进去的就是窗口里的（数字夹到范围里、写错的快捷键保持原样）
     load();
     // 跨设备复制粘贴开着：后台进程要在（登录时自己起）；关了：不再自己起，开着的那个看到设置变了会退
-    setSyncAgent(base_.flag("ClipboardSync"));
+    const std::wstring syncError = setSyncAgent(base_.flag("ClipboardSync"));
+    if (!syncError.empty()) {
+        SetWindowTextW(status_, (L"设置已保存，但同步启停失败：" + syncError).c_str());
+        return false;
+    }
     SetWindowTextW(status_, L"已保存，下一次按键时生效");
     return true;
 }
@@ -1521,29 +1720,16 @@ bool runTar(const std::wstring &archive, const std::wstring &dir, const std::wst
     return code == 0;
 }
 
-/// 在 dir 里（含子目录）找模型（.xnet）和词表，拷到 target；返回拷了几个。
-int collectVoiceFiles(const std::wstring &dir, const std::wstring &target) {
-    int copied = 0;
-    WIN32_FIND_DATAW found{};
-    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &found);
-    if (find == INVALID_HANDLE_VALUE) {
-        return 0;
-    }
-    do {
-        const std::wstring name = found.cFileName;
-        if (name == L"." || name == L"..") {
-            continue;
-        }
-        const std::wstring path = dir + L"\\" + name;
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            copied += collectVoiceFiles(path, target);
-        } else if ((name.size() > 5 && name.compare(name.size() - 5, 5, L".xnet") == 0) ||
-                   name == L"dict.decoder.utf8.txt") {
-            copied += CopyFileW(path.c_str(), (target + L"\\" + name).c_str(), FALSE) ? 1 : 0;
-        }
-    } while (FindNextFileW(find, &found));
-    FindClose(find);
-    return copied;
+bool installVoiceModel(const std::wstring &source, const std::wstring &target, std::string &error,
+                       std::size_t &copied) {
+    return voice_model::install(std::filesystem::path(source), std::filesystem::path(target),
+        [](const std::filesystem::path &staged, std::string &failure) {
+            const std::string utf8 = narrow(staged.wstring());
+            if (wowtype_voice_validate_model(utf8.c_str()) == 0) return true;
+            failure = wowtype_last_error();
+            if (failure.empty()) failure = "语音模型无法加载";
+            return false;
+        }, error, copied);
 }
 
 void removeTree(const std::wstring &dir) {
@@ -1868,6 +2054,137 @@ void SettingsWindow::pingSyncRelay() {
     }).detach();
 }
 
+std::filesystem::path SettingsWindow::managedLexiconPath() const {
+    return std::filesystem::path(dataDir()) / "dicts" / "wanxiang" / "lexicon.tsv";
+}
+
+bool SettingsWindow::managedLexiconSelected(const std::string &path) const {
+    if (path.empty()) return false;
+    try {
+        const auto candidate = std::filesystem::u8path(path);
+        const auto managed = managedLexiconPath();
+        std::error_code ec;
+        if (std::filesystem::equivalent(candidate, managed, ec) && !ec) return true;
+        return _wcsicmp(std::filesystem::absolute(candidate).lexically_normal().c_str(),
+                        std::filesystem::absolute(managed).lexically_normal().c_str()) == 0;
+    } catch (const std::exception &) { return false; }
+}
+
+void SettingsWindow::refreshLexicon() {
+    if (!lexiconStatus_) return;
+    const auto installed = lexicon::installedVersion(managedLexiconPath().parent_path());
+    const auto selected = fromControls().value("Lexicon");
+    std::wstring text = installed ? L"万象词库 " + widen(*installed) + L" 已安装；" : L"尚未安装万象词库；";
+    text += selected.empty() ? L"已选自带词库" : managedLexiconSelected(selected) ? L"已选万象词库" : L"已选手填路径";
+    SetWindowTextW(lexiconStatus_, text.c_str());
+    EnableWindow(lexiconManage_, !downloading_);
+}
+
+void SettingsWindow::lexiconMenu() {
+    if (downloading_) { SetWindowTextW(status_, L"请先等待当前下载或模型安装完成"); return; }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) { SetWindowTextW(status_, L"无法打开词库管理菜单"); return; }
+    const bool installed = lexicon::installedVersion(managedLexiconPath().parent_path()).has_value();
+    AppendMenuW(menu, MF_STRING, kIdLexiconDownload, L"下载或更新万象词库…");
+    AppendMenuW(menu, MF_STRING | (installed ? MF_ENABLED : MF_GRAYED), kIdLexiconUse, L"使用已装万象词库（保存词库项）");
+    AppendMenuW(menu, MF_STRING, kIdLexiconBuiltin, L"切回自带词库（保存词库项）");
+    AppendMenuW(menu, MF_STRING | (installed ? MF_ENABLED : MF_GRAYED), kIdLexiconRemove, L"移除万象词库…");
+    RECT bounds{};
+    GetWindowRect(lexiconManage_, &bounds);
+    const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                                        bounds.left, bounds.bottom, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (command) SendMessageW(hwnd_, WM_COMMAND, command, 0);
+}
+
+bool SettingsWindow::saveLexicon(const std::string &value) {
+    const std::wstring path = dataDir() + L"\\wowtype.conf";
+    CreateDirectoryW(dataDir().c_str(), nullptr);
+    const auto current = readFile(path);
+    if (!current && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SetWindowTextW(status_, L"词库设置保存失败：读不了现有设置文件"); return false;
+    }
+    const Config before = current ? Config::parse(*current) : Config();
+    Config wanted = before;
+    wanted.setValue("Lexicon", value);
+    const auto text = wanted.merged(before, current ? &*current : nullptr);
+    if ((!current || text != *current) && !writeFile(path, text)) {
+        SetWindowTextW(status_, L"词库设置保存失败：写不了设置文件"); return false;
+    }
+    base_.setValue("Lexicon", value);
+    for (const auto &row : rows_) if (std::string(row.def->key) == "Lexicon") {
+        SetWindowTextW(row.control, widen(value).c_str());
+    }
+    refreshLexicon();
+    return true;
+}
+
+void SettingsWindow::useLexicon(bool installed) {
+    if (downloading_) { SetWindowTextW(status_, L"请先等待当前下载或模型安装完成"); return; }
+    const auto path = managedLexiconPath();
+    if (installed && (!lexicon::installedVersion(path.parent_path()) ||
+                      !win::lexicon_pack::plain(path.parent_path(), true) || !win::lexicon_pack::plain(path, false))) {
+        SetWindowTextW(status_, L"没有可用的已装万象词库，请先下载"); return;
+    }
+    if (saveLexicon(installed ? path.u8string() : std::string())) {
+        SetWindowTextW(status_, installed ? L"已保存万象词库路径；已打开的应用请重新打开后使用" :
+                                           L"已切回自带词库；已打开的应用请重新打开后使用");
+    }
+}
+
+void SettingsWindow::downloadLexicon() {
+    if (downloading_) { SetWindowTextW(status_, L"请先等待当前下载或模型安装完成"); return; }
+    if (MessageBoxW(hwnd_, L"将从 WowType 的 GitHub 发布页下载万象词库，校验 SHA256 和词库格式后安装。\n"
+                           L"这不会自动切换当前词库；安装完成后可选“使用已装万象词库”。继续吗？",
+                    L"下载万象词库", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+    const auto dir = dataDir();
+    const bool beta = fromControls().flag("BetaUpdates");
+    const HWND window = hwnd_;
+    downloading_ = true;
+    refreshLexicon();
+    SetWindowTextW(status_, L"正在检查万象词库发布并下载……");
+    std::thread([dir, beta, window] {
+        auto result = std::make_unique<std::wstring>();
+        try {
+            std::string error, version;
+            const auto release = win::fetchLatest(dir, beta, WOWTYPE_VERSION, &error);
+            if (!release || !win::lexicon_pack::install(*release, dir, reportProgress(window, L"万象词库"), error, version)) {
+                *result = L"万象词库安装失败：" + widen(error);
+            } else {
+                *result = L"万象词库 " + widen(version) + L" 已安装，可点管理选择使用；已打开的应用需重开";
+            }
+        } catch (const std::exception &e) { *result = L"万象词库安装失败：" + widen(e.what()); }
+        if (PostMessageW(window, kMessageLexiconDone, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+    }).detach();
+}
+
+void SettingsWindow::removeLexicon() {
+    if (downloading_) { SetWindowTextW(status_, L"请先等待当前下载或模型安装完成"); return; }
+    const auto configPath = dataDir() + L"\\wowtype.conf";
+    const auto current = readFile(configPath);
+    if (!current && GetFileAttributesW(configPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SetWindowTextW(status_, L"无法确认现有词库设置，未移除任何文件"); return;
+    }
+    const bool active = managedLexiconSelected(fromControls().value("Lexicon")) ||
+                        (current && managedLexiconSelected(Config::parse(*current).value("Lexicon")));
+    const wchar_t *question = active ? L"当前已选择万象词库。将先单独保存词库设置，切回自带词库，然后移除万象词库文件。继续吗？" :
+                                     L"移除已装的万象词库文件？手填的其他词库和自带词库保持不变。";
+    if (MessageBoxW(hwnd_, question, L"移除万象词库", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+    if (active && !saveLexicon("")) return;
+    const auto dir = dataDir();
+    const HWND window = hwnd_;
+    downloading_ = true;
+    refreshLexicon();
+    SetWindowTextW(status_, L"正在移除万象词库……");
+    std::thread([dir, window] {
+        std::string error;
+        auto result = std::make_unique<std::wstring>();
+        *result = win::lexicon_pack::remove(dir, error) ? L"万象词库已移除；使用中的应用请重开" :
+                                                       L"万象词库移除失败：" + widen(error);
+        if (PostMessageW(window, kMessageLexiconDone, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+    }).detach();
+}
+
 void SettingsWindow::downloadVoiceModel() {
     if (downloading_) {
         return;
@@ -1880,6 +2197,7 @@ void SettingsWindow::downloadVoiceModel() {
     }
     downloading_ = true;
     EnableWindow(voiceDownload_, FALSE);
+    EnableWindow(voiceModel_, FALSE);
     SetWindowTextW(status_, L"正在下载语音模型（约 100 MB）……");
     const std::wstring dir = dataDir();
     HWND window = hwnd_;
@@ -1887,7 +2205,7 @@ void SettingsWindow::downloadVoiceModel() {
         auto *result = new std::wstring;
         CreateDirectoryW(dir.c_str(), nullptr);
         const std::wstring pack = dir + L"\\wtlocal.apk";
-        const std::wstring tmp = dir + L"\\wtlocal.tmp";
+        const std::wstring tmp = dir + L"\\.wtlocal-unpack-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
         const std::wstring target = dir + L"\\wtlocal";
         WIN32_FILE_ATTRIBUTE_DATA info{};
         std::string error;
@@ -1898,20 +2216,22 @@ void SettingsWindow::downloadVoiceModel() {
                    hashFile(pack, BCRYPT_MD5_ALGORITHM) != kVoicePackMd5) {
             *result = L"下载的语音包校验不对，再试一次";
         } else {
-            removeTree(tmp);
-            CreateDirectoryW(tmp.c_str(), nullptr);
-            // 外层是签名过的 zip（.apk），只取里面的模型包，再解开模型包
-            const std::wstring inner = tmp + L"\\ime_asr_decoder_model.zip";
-            const std::wstring unpacked = tmp + L"\\model";
-            CreateDirectoryW(unpacked.c_str(), nullptr);
-            CreateDirectoryW(target.c_str(), nullptr);
-            if (!runTar(pack, tmp, L"ime_asr_decoder_model.zip") || !runTar(inner, unpacked, L"") ||
-                collectVoiceFiles(unpacked, target) < 2) {
-                *result = L"解包失败（要 Windows 10 1803 以后自带的 tar.exe）";
+            if (!CreateDirectoryW(tmp.c_str(), nullptr)) {
+                *result = L"不能创建独立语音暂存目录，旧模型未改动";
             } else {
-                *result = L"语音模型装好了：按住语音键说话";
+                const std::wstring inner = tmp + L"\\ime_asr_decoder_model.zip";
+                const std::wstring unpacked = tmp + L"\\model";
+                std::size_t copied = 0;
+                if (!CreateDirectoryW(unpacked.c_str(), nullptr) ||
+                    !runTar(pack, tmp, L"ime_asr_decoder_model.zip") || !runTar(inner, unpacked, L"")) {
+                    *result = L"解包失败，旧模型未改动（需要 Windows 自带 tar.exe）";
+                } else if (!installVoiceModel(unpacked, target, error, copied)) {
+                    *result = L"语音模型安装失败：" + widen(error);
+                } else {
+                    *result = L"语音模型已校验并装好：按住语音键说话";
+                }
+                removeTree(tmp);
             }
-            removeTree(tmp);
         }
         DeleteFileW(pack.c_str());
         PostMessageW(window, kMessageVoiceDone, 0, reinterpret_cast<LPARAM>(result));
@@ -1946,6 +2266,7 @@ void SettingsWindow::checkUpdate(bool thenInstall) {
 }
 
 void SettingsWindow::installUpdate() {
+    if (downloading_) return;
     if (!release_) {
         checkUpdate(true);
         return;
@@ -2196,33 +2517,27 @@ void SettingsWindow::importVoiceModel() {
     }
     const std::wstring source = picked;
     CoTaskMemFree(picked);
-    // 要有模型（.xnet）和词表，和核心的 wtlocal::is_ready 一样
-    const bool hasDict = GetFileAttributesW((source + L"\\dict.decoder.utf8.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
-    WIN32_FIND_DATAW found{};
-    HANDLE find = FindFirstFileW((source + L"\\*.xnet").c_str(), &found);
-    const bool hasModel = find != INVALID_HANDLE_VALUE;
-    if (find != INVALID_HANDLE_VALUE) {
-        FindClose(find);
-    }
-    if (!hasDict || !hasModel) {
-        SetWindowTextW(status_, L"这个文件夹里没有 .xnet 模型和 dict.decoder.utf8.txt");
+    if (downloading_) {
+        SetWindowTextW(status_, L"请先等待当前下载或模型安装完成");
         return;
     }
+    downloading_ = true;
+    EnableWindow(voiceModel_, FALSE);
+    EnableWindow(voiceDownload_, FALSE);
+    SetWindowTextW(status_, L"正在暂存并试加载语音模型，旧模型保持不动……");
     const std::wstring target = dataDir() + L"\\wtlocal";
-    CreateDirectoryW(dataDir().c_str(), nullptr);
-    CreateDirectoryW(target.c_str(), nullptr);
-    int copied = 0;
-    find = FindFirstFileW((source + L"\\*").c_str(), &found);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                CopyFileW((source + L"\\" + found.cFileName).c_str(), (target + L"\\" + found.cFileName).c_str(), FALSE)) {
-                ++copied;
-            }
-        } while (FindNextFileW(find, &found));
-        FindClose(find);
-    }
-    SetWindowTextW(status_, (L"导入了 " + std::to_wstring(copied) + L" 个文件，按语音键就能说话").c_str());
+    const HWND window = hwnd_;
+    std::thread([source, target, window] {
+        std::string error;
+        std::size_t copied = 0;
+        auto result = std::make_unique<std::wstring>();
+        if (installVoiceModel(source, target, error, copied)) {
+            *result = L"已校验并导入 " + std::to_wstring(copied) + L" 个文件，按语音键就能说话";
+        } else {
+            *result = L"语音模型导入失败：" + widen(error);
+        }
+        if (PostMessageW(window, kMessageVoiceDone, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+    }).detach();
 }
 
 bool SettingsWindow::systemDark() {
@@ -2275,17 +2590,19 @@ void SettingsWindow::applyLook(const Config &config) {
     }
     // 控件：深色时换系统自带的深色样式（DarkMode_Explorer、DarkMode_CFD），浅色时换回默认。勾选框的深色样式
     // 还是画黑字，深色时去掉样式，字色走 WM_CTLCOLORSTATIC
-    for (HWND h = GetWindow(hwnd_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
-        wchar_t cls[32] = {};
-        GetClassNameW(h, cls, 32);
-        const std::wstring name = cls;
-        const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
-        if (name == L"Button" && (style & BS_TYPEMASK) == BS_AUTOCHECKBOX) {
-            SetWindowTheme(h, dark ? L"" : nullptr, dark ? L"" : nullptr);
-        } else if (name == L"Button" || name == WC_LISTVIEWW) {
-            SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
-        } else if (name == L"ComboBox" || name == L"Edit") {
-            SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);
+    for (HWND parent : {hwnd_, pageHost_}) {
+        for (HWND h = GetWindow(parent, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            wchar_t cls[32] = {};
+            GetClassNameW(h, cls, 32);
+            const std::wstring name = cls;
+            const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+            if (name == L"Button" && (style & BS_TYPEMASK) == BS_AUTOCHECKBOX) {
+                SetWindowTheme(h, dark ? L"" : nullptr, dark ? L"" : nullptr);
+            } else if (name == L"Button" || name == WC_LISTVIEWW || name == TRACKBAR_CLASSW) {
+                SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+            } else if (name == L"ComboBox" || name == L"Edit") {
+                SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);
+            }
         }
     }
     ListView_SetBkColor(wordList_, colorRef(g_look.field));
@@ -2351,6 +2668,77 @@ LRESULT CALLBACK SettingsWindow::tabsProc(HWND hwnd, UINT message, WPARAM wParam
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
+LRESULT CALLBACK SettingsWindow::controlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                           UINT_PTR id, DWORD_PTR self) {
+    if (message == WM_SETFOCUS) {
+        reinterpret_cast<SettingsWindow *>(self)->revealPageControl(hwnd);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, controlProc, id);
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+LRESULT CALLBACK SettingsWindow::pageProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                        UINT_PTR id, DWORD_PTR selfValue) {
+    auto *self = reinterpret_cast<SettingsWindow *>(selfValue);
+    switch (message) {
+    case WM_VSCROLL: {
+        int position = self->pageScroll_;
+        const int page = std::max(self->scale(30), self->pageViewportHeight_ - self->scale(30));
+        switch (LOWORD(wParam)) {
+        case SB_LINEUP: position -= self->scale(30); break;
+        case SB_LINEDOWN: position += self->scale(30); break;
+        case SB_PAGEUP: position -= page; break;
+        case SB_PAGEDOWN: position += page; break;
+        case SB_TOP: position = 0; break;
+        case SB_BOTTOM: position = self->pageScrollMax_; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: {
+            SCROLLINFO info{sizeof info};
+            info.fMask = SIF_TRACKPOS;
+            GetScrollInfo(hwnd, SB_VERT, &info);
+            position = info.nTrackPos;
+            break;
+        }
+        default: return 0;
+        }
+        self->scrollPageTo(position);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        self->pageWheelRemainder_ += static_cast<short>(HIWORD(wParam));
+        const int steps = self->pageWheelRemainder_ / WHEEL_DELTA;
+        self->pageWheelRemainder_ %= WHEEL_DELTA;
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        const int distance = lines == WHEEL_PAGESCROLL ? self->pageViewportHeight_ : self->scale(30) * static_cast<int>(lines);
+        self->scrollPageTo(self->pageScroll_ - steps * distance);
+        return 0;
+    }
+    case WM_ERASEBKGND: {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        FillRect(reinterpret_cast<HDC>(wParam), &client,
+                 self->backgroundBrush_ ? self->backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
+        return 1;
+    }
+    case WM_COMMAND:
+    case WM_NOTIFY:
+    case WM_HSCROLL:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        return SendMessageW(self->hwnd_, message, wParam, lParam);
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, pageProc, id);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
 LRESULT CALLBACK SettingsWindow::proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
         auto *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
@@ -2385,11 +2773,51 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                  backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
         return 1;
     }
+    case WM_DPICHANGED: {
+        dpi_ = HIWORD(wParam) ? HIWORD(wParam) : 96;
+        const auto *suggested = reinterpret_cast<const RECT *>(lParam);
+        if (suggested) {
+            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        HFONT next = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH, L"Microsoft YaHei UI");
+        if (next) {
+            HFONT previous = font_;
+            font_ = next;
+            for (HWND parent : {hwnd_, pageHost_}) {
+                for (HWND h = GetWindow(parent, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+                    SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+                }
+            }
+            if (previous) DeleteObject(previous);
+        }
+        layout(false);
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        return 0;
+    }
+    case WM_DISPLAYCHANGE:
+        if (pageHost_) layout(false);
+        return 0;
     case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA && pageHost_) layout(false);
         // 「设置 → 个性化 → 颜色」换了浅色 / 深色：跟随系统时跟着换
         if (lParam && std::wstring(reinterpret_cast<const wchar_t *>(lParam)) == L"ImmersiveColorSet") {
             lookApplied_.clear();
             applyLook(fromControls());
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        return pageHost_ ? SendMessageW(pageHost_, message, wParam, lParam) : 0;
+    case WM_HSCROLL:
+        for (const auto &row : rows_) {
+            if (isSliderKey(row.def->key) && row.control == reinterpret_cast<HWND>(lParam)) {
+                const int position = static_cast<int>(SendMessageW(row.control, TBM_GETPOS, 0, 0));
+                SetWindowTextW(row.value, (std::to_wstring(position) + L" DIP").c_str());
+                return 0;
+            }
         }
         break;
     case WM_NOTIFY: {
@@ -2478,6 +2906,21 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case kIdCustomTest:
             testTranslate(false);
             return 0;
+        case kIdLexiconManage:
+            lexiconMenu();
+            return 0;
+        case kIdLexiconDownload:
+            downloadLexicon();
+            return 0;
+        case kIdLexiconUse:
+            useLexicon(true);
+            return 0;
+        case kIdLexiconBuiltin:
+            useLexicon(false);
+            return 0;
+        case kIdLexiconRemove:
+            removeLexicon();
+            return 0;
         case kIdVoiceDownload:
             downloadVoiceModel();
             return 0;
@@ -2523,6 +2966,10 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             ShellExecuteW(hwnd_, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         default:
+            if (HIWORD(wParam) == EN_CHANGE) {
+                for (const auto &row : rows_) if (std::string(row.def->key) == "Lexicon" &&
+                                                row.control == reinterpret_cast<HWND>(lParam)) refreshLexicon();
+            }
             // 开发者模式：勾上的时候先问一句（记下来的是明文的打字记录），不同意就退回去
             if (HIWORD(wParam) == BN_CLICKED) {
                 for (const auto &row : rows_) {
@@ -2563,6 +3010,14 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         break;
+    case kMessageLexiconDone: {
+        std::unique_ptr<std::wstring> result(reinterpret_cast<std::wstring *>(lParam));
+        downloading_ = false;
+        refreshLexicon();
+        showUpdateState();
+        SetWindowTextW(status_, result->c_str());
+        return 0;
+    }
     case kMessageSyncPing: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(lParam));
         syncPinging_ = false;
@@ -2584,6 +3039,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         std::unique_ptr<std::pair<std::optional<update::Release>, std::string>> result(
             reinterpret_cast<std::pair<std::optional<update::Release>, std::string> *>(lParam));
         downloading_ = false;
+        refreshLexicon();
         EnableWindow(updateCheck_, TRUE);
         release_ = result->first;
         showUpdateState();
@@ -2605,6 +3061,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     case kMessageUpdateDownloaded: {
         std::unique_ptr<std::wstring> result(reinterpret_cast<std::wstring *>(lParam));
         downloading_ = false;
+        refreshLexicon();
         showUpdateState();
         if (!result->empty() && (*result)[0] == L'!') {
             SetWindowTextW(status_, (L"更新失败：" + result->substr(1)).c_str());
@@ -2621,6 +3078,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     case kMessageLocalDone: {
         std::unique_ptr<std::wstring> result(reinterpret_cast<std::wstring *>(lParam));
         downloading_ = false;
+        refreshLexicon();
         EnableWindow(localModel_, TRUE);
         SetWindowTextW(status_, result->c_str());
         return 0;
@@ -2628,13 +3086,19 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     case kMessageVoiceDone: {
         std::unique_ptr<std::wstring> result(reinterpret_cast<std::wstring *>(lParam));
         downloading_ = false;
+        refreshLexicon();
         EnableWindow(voiceDownload_, TRUE);
+        EnableWindow(voiceModel_, TRUE);
         SetWindowTextW(status_, result->c_str());
         return 0;
     }
     case WM_DESTROY:
         stopTranslateTest();
         stopSyncPairing();
+        if (font_) {
+            DeleteObject(font_);
+            font_ = nullptr;
+        }
         if (backgroundBrush_) {
             DeleteObject(backgroundBrush_);
         }
@@ -2669,6 +3133,7 @@ struct SyncAgent {
     /// 上次看到的 wowtype.conf 原文（变了才重新配置）
     std::optional<std::string> configText;
     bool configured = false;
+    PendingClipboard pending;
 };
 
 SyncAgent *syncAgent = nullptr;
@@ -2716,9 +3181,17 @@ std::optional<std::string> readClipboardText(HWND owner) {
         text = std::nullopt;
     } else if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-            if (const auto *chars = static_cast<const wchar_t *>(GlobalLock(data))) {
-                text = narrow(chars);
-                GlobalUnlock(data);
+            const SIZE_T units = GlobalSize(data) / sizeof(wchar_t);
+            if (units > 0 && units <= 16 * 1024) {
+                if (const auto *chars = static_cast<const wchar_t *>(GlobalLock(data))) {
+                    const auto *end = static_cast<const wchar_t *>(std::wmemchr(chars, L'\0', units));
+                    text = end ? std::optional<std::string>(narrow(std::wstring(chars, end))) : std::nullopt;
+                    GlobalUnlock(data);
+                } else {
+                    text = std::nullopt;
+                }
+            } else {
+                text = std::nullopt;
             }
         }
     }
@@ -2737,10 +3210,13 @@ bool writeClipboardText(HWND owner, const std::string &text) {
     if (!memory) {
         return false;
     }
-    if (auto *target = static_cast<wchar_t *>(GlobalLock(memory))) {
-        std::memcpy(target, wide.c_str(), bytes);
-        GlobalUnlock(memory);
+    auto *target = static_cast<wchar_t *>(GlobalLock(memory));
+    if (!target) {
+        GlobalFree(memory);
+        return false;
     }
+    std::memcpy(target, wide.c_str(), bytes);
+    GlobalUnlock(memory);
     bool opened = false;
     for (int attempt = 0; attempt < 5 && !(opened = OpenClipboard(owner) != 0); ++attempt) {
         Sleep(20);
@@ -2749,7 +3225,11 @@ bool writeClipboardText(HWND owner, const std::string &text) {
         GlobalFree(memory);
         return false;
     }
-    EmptyClipboard();
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        GlobalFree(memory);
+        return false;
+    }
     // 放进去以后内存归系统管；没放成要自己还
     const bool placed = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
     if (!placed) {
@@ -2800,7 +3280,7 @@ void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
     }
     // 没变也照报同一段（空的也报）：核心重新起来以后（刚配好对、换了设置）靠它认出「没变」，
     // 第一次报的只当基准
-    if (agent.text) {
+    if (agent.text && !agent.pending.pending()) {
         wowtype_sync_observe(agent.sync, agent.text->c_str());
     }
     // 最近十分钟有人动过键盘鼠标：中转服务那边保持连接，别的设备复制的马上能到
@@ -2809,14 +3289,14 @@ void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
     if (GetLastInputInfo(&input) && GetTickCount() - input.dwTime < 10 * 60 * 1000) {
         wowtype_sync_touch(agent.sync);
     }
-    std::optional<std::string> latest;
     while (const char *received = wowtype_sync_poll(agent.sync)) {
-        latest = received;
+        agent.pending.receive(received);
     }
-    // 放进系统剪贴板：Ctrl+V 能贴。放进去会触发一次「剪贴板变了」，读回来的还是这一段，核心认得出来、不往回发
-    if (latest && writeClipboardText(hwnd, *latest)) {
-        agent.text = *latest;
-    }
+    agent.pending.retry([&](const std::string &received) {
+        if (!writeClipboardText(hwnd, received)) return false;
+        agent.text = received;
+        return true;
+    });
 }
 
 LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2839,6 +3319,7 @@ LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        RemovePropW(hwnd, kSyncReadyProperty);
         RemoveClipboardFormatListener(hwnd);
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
@@ -2851,45 +3332,55 @@ LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
 } // namespace
 
 int runSyncAgent(HINSTANCE instance) {
-    // 同一时间只有一个
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\WowTypeSyncAgent");
-    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (!mutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
         return 0;
     }
     SyncAgent agent;
+    struct Cleanup {
+        HANDLE mutex;
+        SyncAgent &agent;
+        HINSTANCE instance;
+        HWND hwnd = nullptr;
+        bool registered = false;
+        ~Cleanup() {
+            syncAgent = nullptr;
+            if (hwnd && IsWindow(hwnd)) DestroyWindow(hwnd);
+            if (agent.sync) wowtype_sync_free(agent.sync);
+            if (registered) UnregisterClassW(kSyncAgentClass, instance);
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
+    } cleanup{mutex, agent, instance};
     if (!configureSyncAgent(agent)) {
-        return 0; // 设置里没开
+        const auto text = readFile(dataDir() + L"\\wowtype.conf");
+        return (text ? Config::parse(*text) : Config()).flag("ClipboardSync") ? 1 : 0;
     }
     WNDCLASSEXW cls{};
     cls.cbSize = sizeof(cls);
     cls.lpfnWndProc = syncAgentProc;
     cls.hInstance = instance;
     cls.lpszClassName = kSyncAgentClass;
-    RegisterClassExW(&cls);
-    // 一个从不显示的普通窗口（不是只收消息的窗口）：安装程序换新版本时要找得到它、叫它退
+    if (!RegisterClassExW(&cls)) return 1;
+    cleanup.registered = true;
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kSyncAgentClass, L"WowType 跨设备复制粘贴", WS_POPUP, 0, 0, 0, 0,
                                 nullptr, nullptr, instance, nullptr);
-    if (!hwnd) {
-        return 1;
-    }
+    if (!hwnd) return 1;
+    cleanup.hwnd = hwnd;
     syncAgent = &agent;
-    // 安装程序换完新版本以后把它再起起来
-    RegisterApplicationRestart(L"--sync-agent", 0);
     agent.text = readClipboardText(hwnd);
-    AddClipboardFormatListener(hwnd);
-    SetTimer(hwnd, 1, 1000, nullptr);
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (!AddClipboardFormatListener(hwnd) || !SetTimer(hwnd, 1, 1000, nullptr) ||
+        !SetPropW(hwnd, kSyncReadyProperty, reinterpret_cast<HANDLE>(1))) return 1;
+    RegisterApplicationRestart(L"--sync-agent", 0);
+    MSG msg{};
+    BOOL received = 0;
+    while ((received = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    syncAgent = nullptr;
-    if (agent.sync) {
-        wowtype_sync_free(agent.sync);
-    }
-    ReleaseMutex(mutex);
-    CloseHandle(mutex);
-    return 0;
+    return received == -1 ? 1 : 0;
 }
 
 /// 叫正在跑的后台进程退（卸载、换版本）。
@@ -2900,29 +3391,53 @@ void closeSyncAgent() {
 }
 
 /// 开着：登录时自己起（HKCU 的 Run），现在没在跑就起一个。关了：不再自己起（开着的那个看到设置变了会退）。
-void setSyncAgent(bool enabled) {
+std::wstring setSyncAgent(bool enabled) {
     if (!enabled) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue);
-        return;
+        const LSTATUS removed = RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue);
+        if (removed != ERROR_SUCCESS && removed != ERROR_FILE_NOT_FOUND && removed != ERROR_PATH_NOT_FOUND) {
+            return L"无法移除登录启动项，错误 " + std::to_wstring(removed);
+        }
+        if (HWND agent = FindWindowW(kSyncAgentClass, nullptr)) {
+            if (!PostMessageW(agent, WM_CLOSE, 0, 0)) {
+                return L"无法通知同步进程退出，错误 " + std::to_wstring(GetLastError());
+            }
+        }
+        return {};
     }
     wchar_t path[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) {
-        return;
-    }
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return L"无法取得完整设置程序路径";
     std::wstring command = L"\"" + std::wstring(path) + L"\" --sync-agent";
-    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue, REG_SZ, command.c_str(),
-                    static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
-    if (FindWindowW(kSyncAgentClass, nullptr)) {
-        return; // 已经在跑
+    const LSTATUS stored = RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue, REG_SZ, command.c_str(),
+                                          static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    if (stored != ERROR_SUCCESS) return L"无法写入登录启动项，错误 " + std::to_wstring(stored);
+    if (HWND existing = FindWindowW(kSyncAgentClass, nullptr)) {
+        for (int attempt = 0; attempt < 60; ++attempt) {
+            if (GetPropW(existing, kSyncReadyProperty)) return {};
+            if (!IsWindow(existing)) break;
+            Sleep(50);
+        }
+        return L"已有同步进程未完成剪贴板监听和定时器初始化";
     }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    // CreateProcessW 会改命令行那块内存，要给它一份能写的
-    if (CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+    if (!CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+        return L"无法启动同步进程，错误 " + std::to_wstring(GetLastError());
     }
+    CloseHandle(process.hThread);
+    bool ready = false;
+    DWORD exit = STILL_ACTIVE;
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        if (HWND agent = FindWindowW(kSyncAgentClass, nullptr)) {
+            if (GetPropW(agent, kSyncReadyProperty)) { ready = true; break; }
+        }
+        if (!GetExitCodeProcess(process.hProcess, &exit) || exit != STILL_ACTIVE) break;
+        Sleep(50);
+    }
+    CloseHandle(process.hProcess);
+    if (!ready) return L"同步进程未就绪，退出状态 " + std::to_wstring(exit);
+    return {};
 }
 
 int changeInputList(bool enable) {
@@ -2947,9 +3462,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     if (wcsstr(GetCommandLineW(), L"--disable-input")) {
         // 卸载：后台同步进程也停掉、不再登录时自己起
-        setSyncAgent(false);
-        closeSyncAgent();
-        return changeInputList(false);
+        const std::wstring syncError = setSyncAgent(false);
+        const int inputResult = changeInputList(false);
+        return !syncError.empty() ? 1 : inputResult;
     }
     if (wcsstr(GetCommandLineW(), L"--sync-agent")) {
         return runSyncAgent(instance);
@@ -2965,7 +3480,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_TAB_CLASSES | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_TAB_CLASSES | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     SettingsWindow window;
     if (!window.create(instance)) {

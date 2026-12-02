@@ -13,23 +13,28 @@ namespace wowtype {
 /// 从 UTF-8 取下一个码位，i 往后挪；坏字节当 U+FFFD，挪一个字节。
 inline uint32_t nextCodepoint(std::string_view s, std::size_t &i) {
     const auto b = [&](std::size_t k) { return static_cast<uint8_t>(s[k]); };
+    if (i >= s.size()) {
+        return 0;
+    }
     const uint8_t c = b(i);
     const auto cont = [&](std::size_t k) { return k < s.size() && (b(k) & 0xC0) == 0x80; };
     if (c < 0x80) {
         i += 1;
         return c;
     }
-    if ((c & 0xE0) == 0xC0 && cont(i + 1)) {
+    if (c >= 0xC2 && c <= 0xDF && cont(i + 1)) {
         const uint32_t cp = ((c & 0x1Fu) << 6) | (b(i + 1) & 0x3Fu);
         i += 2;
         return cp;
     }
-    if ((c & 0xF0) == 0xE0 && cont(i + 1) && cont(i + 2)) {
+    if (c >= 0xE0 && c <= 0xEF && cont(i + 1) && cont(i + 2) &&
+        (c != 0xE0 || b(i + 1) >= 0xA0) && (c != 0xED || b(i + 1) < 0xA0)) {
         const uint32_t cp = ((c & 0x0Fu) << 12) | ((b(i + 1) & 0x3Fu) << 6) | (b(i + 2) & 0x3Fu);
         i += 3;
         return cp;
     }
-    if ((c & 0xF8) == 0xF0 && cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+    if (c >= 0xF0 && c <= 0xF4 && cont(i + 1) && cont(i + 2) && cont(i + 3) &&
+        (c != 0xF0 || b(i + 1) >= 0x90) && (c != 0xF4 || b(i + 1) < 0x90)) {
         const uint32_t cp = ((c & 0x07u) << 18) | ((b(i + 1) & 0x3Fu) << 12) | ((b(i + 2) & 0x3Fu) << 6) |
                             (b(i + 3) & 0x3Fu);
         i += 4;
@@ -40,6 +45,9 @@ inline uint32_t nextCodepoint(std::string_view s, std::size_t &i) {
 }
 
 inline void appendUtf8(std::string &out, uint32_t cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        cp = 0xFFFD;
+    }
     if (cp < 0x80) {
         out += static_cast<char>(cp);
     } else if (cp < 0x800) {
@@ -93,7 +101,13 @@ inline int utf16Offset(std::string_view s, int byteOffset) {
     const std::size_t end = byteOffset < 0 ? 0 : std::min<std::size_t>(static_cast<std::size_t>(byteOffset), s.size());
     int units = 0;
     for (std::size_t i = 0; i < end;) {
-        units += nextCodepoint(s, i) >= 0x10000 ? 2 : 1;
+        std::size_t next = i;
+        const uint32_t cp = nextCodepoint(s, next);
+        if (next > end) {
+            break;
+        }
+        units += cp >= 0x10000 ? 2 : 1;
+        i = next;
     }
     return units;
 }

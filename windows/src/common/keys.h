@@ -84,6 +84,8 @@ struct KeyInput {
     uint32_t keysym = 0;
     uint32_t modifiers = 0;
     bool release = false;
+    uint32_t code = 0;
+    bool repeat = false;
 
     std::optional<uint8_t> ascii() const {
         if (keysym >= 0x20 && keysym <= 0x7e) {

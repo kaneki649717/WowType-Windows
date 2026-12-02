@@ -182,7 +182,7 @@ bool Composer::handle(const KeyInput &key) {
     return handleComposing(key);
 }
 
-bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right) {
+bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code, bool repeat) {
     configure(); // 翻译器可能刚配好：「译」这一档跟着
     WowtypeKey raw{};
     raw.size = sizeof(WowtypeKey);
@@ -190,6 +190,14 @@ bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool
     raw.release = down ? 0 : 1;
     raw.modifiers = otherModifiers ? mod::control : 0;
     raw.time_ms = nowMs;
+    raw.code = code;
+    raw.repeat = repeat ? 1 : 0;
+    if (client_) {
+        raw.hints |= client_->inputHints();
+        if (!client_->allowsTranslation()) {
+            raw.hints |= WOWTYPE_KEY_HINT_NO_TRANSLATE;
+        }
+    }
     const WowtypeFrame *frame = wowtype_session_key(session_, &raw);
     if (frame && frame->wake_after_ms > 0 && onTranslatePoll) {
         // 单按 Shift 等双击（#253）：到时间没有第二下，pollTranslation 里切
@@ -207,6 +215,13 @@ void Composer::otherModifierChanged() {
     WowtypeKey raw{};
     raw.size = sizeof(WowtypeKey);
     raw.action = WOWTYPE_KEY_ACTION_OBSERVE;
+    raw.time_ms = now();
+    if (client_) {
+        raw.hints |= client_->inputHints();
+        if (!client_->allowsTranslation()) {
+            raw.hints |= WOWTYPE_KEY_HINT_NO_TRANSLATE;
+        }
+    }
     followObserved(wowtype_session_key(session_, &raw));
 }
 
@@ -215,7 +230,17 @@ void Composer::observe(const KeyInput &key) {
     raw.size = sizeof(WowtypeKey);
     raw.keysym = key.keysym;
     raw.modifiers = key.modifiers;
+    raw.code = key.code;
+    raw.repeat = key.repeat ? 1 : 0;
+    raw.release = key.release ? 1 : 0;
     raw.action = WOWTYPE_KEY_ACTION_OBSERVE;
+    raw.time_ms = now();
+    if (client_) {
+        raw.hints |= client_->inputHints();
+        if (!client_->allowsTranslation()) {
+            raw.hints |= WOWTYPE_KEY_HINT_NO_TRANSLATE;
+        }
+    }
     followObserved(wowtype_session_key(session_, &raw));
 }
 
@@ -464,6 +489,8 @@ bool Composer::sendToSession(const KeyInput &key, uint32_t action) {
     raw.size = sizeof(WowtypeKey);
     raw.keysym = key.keysym;
     raw.modifiers = key.modifiers;
+    raw.code = key.code;
+    raw.repeat = key.repeat ? 1 : 0;
     raw.release = key.release ? 1 : 0;
     raw.action = action;
     raw.time_ms = now();

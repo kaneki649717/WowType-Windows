@@ -36,6 +36,46 @@
 | 1.19 | 0.7.13 | 跨设备复制粘贴（[SYNC.md](SYNC.md)）：加 `wowtype_sync_new` / `_free` / `_configure`（`WowtypeSyncConfig`，带 `size`）/ `_observe`（本机剪贴板现在是什么）/ `_touch` / `_poll`（取别的设备复制的，同时记进剪贴板历史）/ `_from` / `_status`（一行 JSON）；配对给设置界面用：`wowtype_sync_pair_host` / `_pair_join`（`WowtypeSyncPairConfig`）/ `_pairing_state` / `_pairing_text` / `_pairing_free`、`wowtype_sync_unpair`、`wowtype_sync_paired`、`wowtype_sync_ping`（这一个要连网、会等）。线程都是核心自己的，别的函数都不阻塞。核心不带 `sync` 特性编译时 `_new` 返回 NULL、其余什么也不做 |
 | 1.20 | 0.7.14 | 开发者模式的打字记录（[DEVLOG.md](DEVLOG.md)）：加 `wowtype_devlog_configure`（记录文件的路径、开不开；整个进程一份）/ `_enabled` / `_set_app`（现在在哪个应用里打字）/ `_clear`（设置界面清空）。打开以后会话的每次调用（`wowtype_session_key` / `_select` / `_choose` / `_reset`……）自己把记录写进文件，外壳不用再做别的；关着时（默认）和以前一样，什么都不记 |
 
+### 1.21：语音模型纯校验
+
+新增 `int wowtype_voice_validate_model(const char *model_dir)`，显式传入非空 UTF-8 目录。
+成功返回 0，缺文件、损坏、非法路径或构建未启用 voice 时返回 -1，原因由同一线程的
+`wowtype_last_error()` 获取。函数同步试加载完整模型和词表，不启用麦克风、不下载、不写文件、
+不替换运行中的模型缓存；设置程序应在后台线程校验 staging，成功后再安全切换正式目录。
+现有函数、会话结构体、所有权及主版本不变。
+
+### 1.22：跨进程统一学习保存
+
+新增四个 additive 接口，主版本、现有结构体、原有用户词库与输入习惯的 save/load 接口不变：
+
+```c
+int32_t wowtype_engine_start_learning(WowtypeEngineHandle *engine, const char *data_dir);
+int32_t wowtype_engine_save_learning_async(WowtypeEngineHandle *engine);
+int32_t wowtype_engine_poll_learning(WowtypeEngineHandle *engine);
+int32_t wowtype_engine_save_learning(WowtypeEngineHandle *engine);
+```
+
+- `start_learning` 要求非空 UTF-8 数据目录；只配置内存和启动核心线程，成功返回 0，参数或线程启动失败返回 -1。
+  目录打开、首次读取、跨进程锁和初始化都在后台，启动成功不等于磁盘已读好；后台错误由 `poll_learning` 报告。
+  线程启动失败直接报错，绝不退回调用线程做文件 I/O。
+- `save_learning_async` 只提交内存任务并通知同一个核心线程，0 表示已接受，-1 表示未启动或提交失败。
+  每次学习、撤销学习、忘词也会自动通知后台；调度只在这个线程里进行，外壳不要另建学习保存线程。
+- `poll_learning` 只应用后台已完成的内存快照，并重放本进程尚未确认的学习增量；不读文件、不取文件锁。
+  返回 1 表示已应用更新，0 表示暂无更新，-1 表示后台失败，原因用同一线程的 `wowtype_last_error()` 读取。
+  读取失败不确认成功版本，也不会以空基线覆盖原有数据。
+- `save_learning` 请求保存、等待核心后台完成并应用结果，成功返回 0，未启动或失败返回 -1。
+  它会等待，供工具或其他非按键线程使用；不得在 TSF 按键回调或宿主引擎锁内调用。
+
+采用这组接口时，`learning.v1.json` 是单个权威提交文件，数据与增量 receipt 一起原子替换；
+`user.tsv`、`history.tsv` 是兼容导出。首次没有权威文件时才导入旧 TSV，读取或解析失败就停止此次保存，
+不把错误当成空文件。重试通过 receipt 去重；导出部分失败不撤回已经完成的权威提交。
+同一存储最多有 64 个并行 actor lease 槽，锁文件按需创建；容量满时显式报错并保留未确认学习，
+不静默淘汰活跃 actor 的 receipt。后台线程不访问 live Engine，也不在宿主引擎锁内执行文件 I/O。
+外壳继续按原有单句柄串行调用约定使用 `start`、`submit`、`poll`，后台结果由 `poll` 回到调用线程应用。
+
+后台批处理使用短暂 quiet 与最长提交间隔；只要宿主进程仍存活，尾部学习和失败任务可继续处理。
+宿主立即崩溃、被强杀或断电时，尚未完成落盘的最后一段学习仍可能丢失；这组接口不新增服务或自启动项。
+
 ## 所有权和生命周期
 
 - `wowtype_engine_new` 返回的句柄用 `wowtype_engine_free` 释放；`wowtype_voice_new`、`wowtype_translate_new`、`wowtype_stats_new` 同理各配各的 `_free`。
@@ -50,6 +90,7 @@
 - 「指针在下一次调用前有效」的那些缓冲区是线程局部的，跨线程拿到的指针不要混用。
 - 语音、翻译句柄各自管自己的后台线程；`_poll` 不阻塞，外壳在自己的定时器里调。
 - 引擎有一个存盘线程（1.11，第一次调 `_save_*_async` 时才起）：只写交给它的那份拷贝，不碰引擎；`wowtype_engine_free` 等它写完再释放。
+- 统一学习存储（1.22）的线程由 `wowtype_engine_start_learning` 启动，读盘、跨进程合并与保存都在核心后台完成；`wowtype_engine_poll_learning` 只在调用线程应用内存结果。使用这条路径时，外壳不要为同一数据另建学习 worker，也不要把异步提交成功当成已经落盘。
 - 打字统计的记录器（1.12）在一个线程用（外壳的按键线程）；它有自己的写文件线程（打开统计时才起），按键线程不读写文件，`wowtype_stats_free` 等它写完。
 
 ## 错误

@@ -483,8 +483,15 @@ fn spawn_server(command: Command) -> std::io::Result<Child> {
 #[cfg(windows)]
 fn spawn_server(mut command: Command) -> std::io::Result<Child> {
     crate::platform::no_console_window(&mut command);
-    let child = command.spawn()?;
-    crate::platform::tie_to_this_process(&child);
+    let mut child = command.spawn()?;
+    if let Err(error) = crate::platform::tie_to_this_process(&child) {
+        let cleanup = child.kill().and_then(|()| child.wait().map(|_| ()));
+        let message = match cleanup {
+            Ok(()) => format!("无法管理本地翻译进程，已停止：{error}"),
+            Err(cleanup_error) => format!("无法管理本地翻译进程：{error}；清理失败：{cleanup_error}"),
+        };
+        return Err(std::io::Error::new(error.kind(), message));
+    }
     Ok(child)
 }
 

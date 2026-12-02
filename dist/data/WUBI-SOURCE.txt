@@ -1,0 +1,14 @@
+wubi86.tsv（五笔 86 码表）
+数据来源：Rime 五笔字型 rime-wubi（https://github.com/rime/rime-wubi），码表源自 ibus-table / 极点五笔，
+原始编码方案为王永民先生的五笔字型 86 版；作者与来源见 WUBI-AUTHORS。
+许可证：LGPL-3.0（GNU Lesser General Public License v3），全文见 WUBI-LICENSE；
+LGPL-3.0 是在 GPL-3.0 之上的附加许可，GPL-3.0 全文见同目录（或软件包）里的 LICENSE / COPYING。
+版本：rime-wubi 提交 152a0d3f3efe40cae216d1e3b338242446848d07（2023-10-25）
+源文件：wubi86.dict.yaml，sha256 f833d86b72341fe82e069a425b6625f29ef85f1bc0f34f6fb7975fe514888b5a
+下载：https://raw.githubusercontent.com/rime/rime-wubi/152a0d3f3efe40cae216d1e3b338242446848d07/wubi86.dict.yaml
+
+wubi86.tsv 由 WowType 的 tools/wubi2tsv.py 转换，scripts/make-wubi.sh 可重新生成（逐字节相同）：
+第一行是版本标记（# wowtype-data: wubi86.tsv 2023.10.25.0 ...），
+之后每行 code<TAB>词<TAB>频次，按码升序、频次降序；去掉了 z 开头的符号码、权重为 0 的扩展区生僻字与部首、
+注释掉的条目和 stem（构词码）列；没有权重的《通用规范汉字表》字频次记 1。
+WowType 的源代码（含上面两个脚本）：https://github.com/Gloridust/WowType

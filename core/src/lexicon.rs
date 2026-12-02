@@ -1706,6 +1706,26 @@ impl UserLexicon {
         self.user.read().map(|u| u.list.clone()).unwrap_or_default()
     }
 
+    pub fn replace_user_words(&self, words: &[(String, String, f64)]) -> Result<()> {
+        {
+            let user = self.user.read().map_err(|_| anyhow!("user lexicon lock poisoned"))?;
+            if user.list.as_slice() == words { return Ok(()); }
+        }
+        let mut replacement = UserWords::default();
+        for (pinyin, word, frequency) in words {
+            let pinyin = Self::check_word(pinyin, word)?;
+            if !frequency.is_finite() || *frequency < 0.0 {
+                bail!("用户词频无效，未替换现有词库");
+            }
+            replacement.put(pinyin, word, *frequency);
+        }
+        replacement.rebuild();
+        let mut user = self.user.write().map_err(|_| anyhow!("user lexicon lock poisoned"))?;
+        *user = replacement;
+        self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// word 在不在用户词库里（学到的、手动加的；不算自定义词）。
     pub fn contains(&self, word: &str) -> bool {
         self.user.read().is_ok_and(|u| u.pos.contains_key(word))

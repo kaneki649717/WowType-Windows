@@ -8,7 +8,8 @@
 //
 // 数据放在哪：
 //   安装目录（DLL 旁边的 data\）  lexicon.tsv、english.txt、words.lm、s2t.tsv、wubi86.tsv、nnlm.bin（安装包带的）
-//   %LOCALAPPDATA%\WowType\        wowtype.conf、user.tsv、history.tsv、custom.tsv、emoji-recent.txt、translate.key、
+//   %LOCALAPPDATA%\WowType\        wowtype.conf、learning.v1.json（学习主存储）、user.tsv/history.tsv（兼容导出）、
+//                                   custom.tsv、emoji-recent.txt、translate.key、
 //                                   words.domain.lm、wetype\nlrgpt2_nnlm.bin、models\、llama\、wowtype.log
 //   （测试时 WOWTYPE_DATA_DIR 可以换数据目录，和 macOS 一样）
 
@@ -38,7 +39,7 @@ public:
     void ensureLoading();
     WowtypeEngineHandle *engine() const { return engine_.load(); }
 
-    /// 看看设置文件、自定义词改了没有（按键时调，只比文件的修改时间）。改了 configGeneration 加一。
+    /// 看看设置文件、自定义词改了没有，并只在内存里接收核心后台合并的学习结果；学习文件不在这里读写。
     void checkForChanges();
     const Config &config() const { return config_; }
     uint64_t configGeneration() const { return configGeneration_; }
@@ -50,11 +51,12 @@ public:
     /// 互译的翻译器（设置里第一次打开 Translate 时建，之后一直留着，所有输入框共用）。
     WowtypeTranslator *translator() const { return translator_; }
 
-    /// 上屏里有学到的词：最多隔 2 秒存一次（别的应用进程要尽快看到）。忘掉了学错的词：马上存。
+    /// 上屏、忘词后只通知核心后台存储；quiet/max-delay、跨进程合并和失败重试由核心 worker 负责。
     void didCommit();
     void didForget();
-    /// 存用户词库和输入习惯（核心的后台线程写）。wait：等写完。
-    void save(bool wait = false);
+    /// 只请求后台保存，不等待磁盘；TSF 停用时也不 join 或同步 flush。
+    /// 宿主立即崩溃、强杀或断电时，最后尚未落盘的学习仍可能丢失。
+    void save();
 
     /// 检查更新（设置里 CheckUpdate 开着时，和 macOS 一样）：切到输入法时最多一小时看一次，上次查过一天了才在后台
     /// 问 GitHub，结果记在数据目录的 update-state（设置窗口也读写它）。
@@ -83,8 +85,8 @@ private:
     void loadConfig();
     void applyEngineSettings(WowtypeEngineHandle *engine);
     void applyTranslateSettings();
-    /// 学习数据的文件和上次合并时不一样了就合并进来（别的应用进程存的、自己存的都行）。
-    void mergeLearning(WowtypeEngineHandle *engine);
+    bool startLearning(WowtypeEngineHandle *engine);
+    void logLearningError(const wchar_t *operation);
     WowtypeEngineHandle *makeEngine();
     std::wstring lexiconPath() const;
 
@@ -100,11 +102,10 @@ private:
     WowtypeTranslator *translator_ = nullptr;
     WowtypeStats *stats_ = nullptr;
     VoiceInput voice_;
-    int commitsSinceSave_ = 0;
-    /// user.tsv、history.tsv 上次是我们读的或者写的时候的修改时间：变了就是别的应用进程存过，存盘前先合并进来
-    FILETIME userStamp_{};
-    FILETIME historyStamp_{};
-    ULONGLONG lastSave_ = 0;
+    std::string learningDataDir_;
+    bool learningStarted_ = false;
+    ULONGLONG nextLearningStart_ = 0;
+    ULONGLONG nextLearningErrorLog_ = 0;
     bool updateChecking_ = false;
     ULONGLONG nextUpdateLook_ = 0;
     DWORD clipboardSequence_ = 0;
