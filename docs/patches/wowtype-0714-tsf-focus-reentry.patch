@@ -1,0 +1,27 @@
+diff --git a/windows/src/tsf/text_service.cpp b/windows/src/tsf/text_service.cpp
+--- a/windows/src/tsf/text_service.cpp
++++ b/windows/src/tsf/text_service.cpp
+@@ -1703,12 +1703,14 @@
+ STDMETHODIMP TextService::OnSetThreadFocus() {
+     CoreScope lock(*this);
++    if (!activated_) return S_OK;
++    // Record thread focus before reentrant TSF calls can supersede the document work.
++    threadFocused_ = true;
+     const uint64_t focusSession = ++focusSession_;
+     const uint64_t epoch = activationEpoch_;
+     const auto callbackCurrent = [&] {
+         return activated_ && focusSession == focusSession_ && epoch == activationEpoch_;
+     };
+-    if (!callbackCurrent()) return S_OK;
+     ComPtr<ITfDocumentMgr> focus;
+     ComPtr<ITfContext> next;
+     if (threadMgr_) {
+         const HRESULT hr = threadMgr_->GetFocus(&focus);
+@@ -1732,7 +1734,6 @@
+     lastInserted_ = 0;
+     sampleClipboardPending_ = next != nullptr;
+     sampleClipboardReady_ = false;
+-    threadFocused_ = true;
+     // 从别的应用切回来：设了「默认中/英文」就定一次（WindowMode，#254）
+     const HWND window = focus ? topLevelWindow(focus.Get()) : nullptr;
+     if (!callbackCurrent()) return S_OK;
