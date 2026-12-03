@@ -1,4 +1,4 @@
-name: WowType x64 private test build
+name: WowType x64 test build (no upload)
 
 'on':
   push:
@@ -15,12 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  private-test-build:
-    if: >-
-      github.repository == 'kaneki649717/WowType-Windows' &&
-      github.event.repository.private == true &&
-      github.event.before == '768bb885184b12c0fdc68b3b0b6eb9632829a20a' &&
-      !github.event.deleted
+  test-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -31,13 +26,28 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 1
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Verify the one-off build scope
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != 'kaneki649717/WowType-Windows' ||
+                "$GITHUB_REF" != 'refs/heads/fix/windows-tsf-focus-reentry-0714' ||
+                "$GITHUB_EVENT_NAME" != 'push' ]]; then
+            echo 'This check is limited to the WowType TSF repair branch push.' >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
+                "$(git rev-parse 'HEAD^')" != '63763153437dab40077855a7e6075130e681e146' ||
+                "$(git diff-tree --no-commit-id --name-only -r HEAD)" != '.github/workflows/wowtype-oneoff-build.yml' ]]; then
+            echo 'Unexpected source commit, parent, or changed files; stopping before building.' >&2
+            exit 1
+          fi
 
       - name: Apply and verify the two TSF patches
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
           focus=docs/patches/wowtype-0714-tsf-focus-reentry.patch
           search=docs/patches/wowtype-0714-search-candidate-layout.patch
@@ -97,33 +107,15 @@ jobs:
           python3 scripts/test-config-contract.py
           BUILD
 
-      - name: Stage only the checked test installer
+      - name: Verify installer without uploading it
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/wowtype-oneoff"
-          source_exe="$work/dist/windows/WowType-0.7.14-windows-x64-setup.exe"
-          test -s "$source_exe" && test ! -L "$source_exe" || exit 1
-          mkdir "$work/artifact"
-          installer="WowType-0.7.14-TSF-test-${GITHUB_SHA:0:8}-windows-x64-setup.exe"
-          cp -- "$source_exe" "$work/artifact/$installer"
-          cd "$work/artifact"
-          sha256sum -- "$installer" > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
+          cd "$RUNNER_TEMP/wowtype-oneoff/dist/windows"
+          installer=WowType-0.7.14-windows-x64-setup.exe
+          test -f "$installer" && test -s "$installer" && test ! -L "$installer"
           {
             printf 'Workflow checkout: %s\n' "$GITHUB_SHA"
-            printf 'Base source: 8432b384311d51fc014edf667be8d8e2d7578056\n'
-            printf 'TSF focus patch: e920ce27e497130529ea469d4bd5d87fb43415d4\n'
-            printf 'TSF candidate layout patch: 371026043cd276c0858e6b930001930f4c685ecd\n'
-            printf 'Unsigned private test build. Windows 11 desktop behavior was not tested.\n'
-            cat SHA256SUMS
-          } > build-info.txt
-          cat build-info.txt >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the private test package for one day
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: wowtype-windows-x64-tsf-test
-          path: ${{ runner.temp }}/wowtype-oneoff/artifact/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+            printf 'Installer size: %s bytes\n' "$(stat --format='%s' -- "$installer")"
+            sha256sum -- "$installer"
+            printf 'Unsigned test build. No installer uploaded. Windows desktop behavior was not tested.\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
