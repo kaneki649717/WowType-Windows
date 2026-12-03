@@ -1,0 +1,129 @@
+name: WowType x64 private test build
+
+'on':
+  push:
+    branches:
+      - fix/windows-tsf-focus-reentry-0714
+    paths:
+      - .github/workflows/wowtype-oneoff-build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-tsf-0714-oneoff
+  cancel-in-progress: true
+
+jobs:
+  private-test-build:
+    if: >-
+      github.repository == 'kaneki649717/WowType-Windows' &&
+      github.event.repository.private == true &&
+      github.event.before == '768bb885184b12c0fdc68b3b0b6eb9632829a20a' &&
+      !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the exact workflow commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply and verify the two TSF patches
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          focus=docs/patches/wowtype-0714-tsf-focus-reentry.patch
+          search=docs/patches/wowtype-0714-search-candidate-layout.patch
+          test "$(git hash-object "$focus")" = e920ce27e497130529ea469d4bd5d87fb43415d4
+          test "$(git hash-object "$search")" = 371026043cd276c0858e6b930001930f4c685ecd
+          for patch in "$focus" "$search"; do
+            git apply --index --check --whitespace=error-all "$patch"
+            git apply --index --whitespace=error-all "$patch"
+          done
+          git diff --cached --check
+          git diff --cached --stat
+          test "$(git hash-object windows/src/tsf/text_service.cpp)" = 17fba8da22e01a635d322fd6efaceb44e70a4c39
+          test "$(git hash-object windows/src/tsf/text_service.h)" = 70636ee5888711066f074dc78411a776ef56e3b7
+          test "$(git hash-object windows/src/tsf/tsf_contract.h)" = 3be355ec9058ff3e41fd6696b2d2980e19767756
+          test "$(git hash-object windows/tests/tsf_contract_test.cpp)" = 3ec2fdda52e4afe184721535dd61dfcf7b7bc89c
+
+      - name: Verify the bundled lexicon and model data
+        run: |
+          set -euo pipefail
+          declare -A checked=()
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) path=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) path="dist/data/$name" ;;
+              *) printf 'Unexpected manifest entry: %s\n' "$name" >&2; exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$path" && test ! -L "$path" || exit 1
+            [[ -z "${checked[$name]+present}" ]]
+            printf '%s  %s\n' "$digest" "$path" | sha256sum --check --strict
+            checked[$name]=1
+          done < dist/data/DATA-MANIFEST
+          test "${#checked[@]}" -eq 6
+
+      - name: Build and run existing checks in the pinned image
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-oneoff"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-oneoff-cross \
+            --file "$GITHUB_WORKSPACE/windows/Dockerfile.cross" "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-oneoff-cross bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          bash windows/build-docker.sh
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          bash scripts/abi-smoke.sh
+          python3 scripts/test-config-contract.py
+          BUILD
+
+      - name: Stage only the checked test installer
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-oneoff"
+          source_exe="$work/dist/windows/WowType-0.7.14-windows-x64-setup.exe"
+          test -s "$source_exe" && test ! -L "$source_exe" || exit 1
+          mkdir "$work/artifact"
+          installer="WowType-0.7.14-TSF-test-${GITHUB_SHA:0:8}-windows-x64-setup.exe"
+          cp -- "$source_exe" "$work/artifact/$installer"
+          cd "$work/artifact"
+          sha256sum -- "$installer" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          {
+            printf 'Workflow checkout: %s\n' "$GITHUB_SHA"
+            printf 'Base source: 8432b384311d51fc014edf667be8d8e2d7578056\n'
+            printf 'TSF focus patch: e920ce27e497130529ea469d4bd5d87fb43415d4\n'
+            printf 'TSF candidate layout patch: 371026043cd276c0858e6b930001930f4c685ecd\n'
+            printf 'Unsigned private test build. Windows 11 desktop behavior was not tested.\n'
+            cat SHA256SUMS
+          } > build-info.txt
+          cat build-info.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the private test package for one day
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wowtype-windows-x64-tsf-test
+          path: ${{ runner.temp }}/wowtype-oneoff/artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
