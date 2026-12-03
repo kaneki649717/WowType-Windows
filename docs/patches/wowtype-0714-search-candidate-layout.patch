@@ -1,0 +1,217 @@
+diff --git a/windows/src/tsf/text_service.cpp b/windows/src/tsf/text_service.cpp
+--- a/windows/src/tsf/text_service.cpp
++++ b/windows/src/tsf/text_service.cpp
+@@ -1177,6 +1177,8 @@
+     auto result = std::move(*popupResult_);
+     popupResult_.reset();
+     const auto &request = *result.request;
++    bool retryMissingLayout = false;
+     if (popupCurrent(request) && window_) {
++        retryMissingLayout = result.layoutUnavailable && !result.discardPage;
+         if (result.discardPage) {
+             page_.reset();
+@@ -1201,7 +1203,7 @@
+             window_->hide();
+         }
+     }
+-    popupReads_.finish(request.ticket);
++    popupReads_.finish(request.ticket, retryMissingLayout);
+ }
+ 
+ void TextService::drainEdits() {
+@@ -1518,22 +1520,48 @@
+             return;
+         }
+     }
++    ITfContext *context = request->context.Get();
++    const auto composition = composition_;
++    const bool composing = composition && compositionEpoch_ == request->epoch &&
++                           sameObject(compositionContext_.Get(), context);
++    if (!popupCurrent(*request)) return;
+     ComPtr<ITfRange> range;
+-    if (composition_ && compositionEpoch_ == request->epoch &&
+-        sameObject(compositionContext_.Get(), request->context.Get())) {
+-        composition_->GetRange(&range);
++    if (composing) {
++        composition->GetRange(&range);
+     } else {
+-        range = selectionRange(ec, request->context.Get());
++        range = selectionRange(ec, context);
+     }
++    if (!popupCurrent(*request)) return;
+     RECT rect{};
+-    BOOL clipped = FALSE;
+-    HRESULT textExt = E_FAIL;
+-    if (range && SUCCEEDED(request->context->GetActiveView(&result.view)) && result.view) {
+-        textExt = result.view->GetTextExt(ec, range.Get(), &rect, &clipped);
++    bool textAnchor = false;
++    bool layoutMayRecover = false;
++    if (SUCCEEDED(context->GetActiveView(&result.view)) && result.view) {
++        if (!popupCurrent(*request)) return;
++        const auto measure = [&](ITfRange *target) {
++            RECT bounds{};
++            BOOL clipped = FALSE;
++            const HRESULT hr = result.view->GetTextExt(ec, target, &bounds, &clipped);
++            const bool hasExtent = bounds.right >= bounds.left && bounds.bottom >= bounds.top &&
++                                   (bounds.right > bounds.left || bounds.bottom > bounds.top);
++            layoutMayRecover = layoutMayRecover || popupLayoutMayRecover(hr == TF_E_NOLAYOUT, SUCCEEDED(hr), hasExtent);
++            if (FAILED(hr) || !hasExtent) return false;
++            rect = bounds;
++            return true;
++        };
++        textAnchor = range && measure(range.Get());
++        if (!popupCurrent(*request)) return;
++        // Some stores report caret geometry before they report the full composition bounds.
++        if (!textAnchor && composing) {
++            const auto caret = selectionRange(ec, context);
++            if (!popupCurrent(*request)) return;
++            if (caret && SUCCEEDED(caret->Collapse(ec, TF_ANCHOR_END))) {
++                if (!popupCurrent(*request)) return;
++                textAnchor = measure(caret.Get());
++            }
++        }
+     }
+     if (!popupCurrent(*request)) return;
+-    const bool hasExtent = rect.bottom > rect.top || rect.right > rect.left;
+-    if (SUCCEEDED(textExt) && hasExtent) {
++    if (textAnchor) {
+         result.anchor = rect;
+         result.valid = true;
+         result.updatedAt = GetTickCount64();
+@@ -1553,15 +1581,16 @@
+                 result.updatedAt = GetTickCount64();
+             }
+         }
+-        if (!result.valid && popupLayoutMayRecover(textExt == TF_E_NOLAYOUT, SUCCEEDED(textExt), hasExtent) &&
++        if (!result.valid && layoutMayRecover &&
+             popupAnchorIsRecent(anchorValid_, GetTickCount64(), anchorUpdatedAt_, 500) &&
+             sameObject(anchorView_.Get(), result.view.Get())) {
+             result.anchor = anchor_;
+             result.valid = true;
+             result.updatedAt = anchorUpdatedAt_;
+         }
+     }
+     if (!popupCurrent(*request)) return;
++    result.layoutUnavailable = !result.valid && layoutMayRecover;
+     popupResult_ = std::move(result);
+     scheduleDeferred();
+ }
+@@ -1678,7 +1707,10 @@
+         invalidatePopup();
+         return S_OK;
+     }
+-    if (page_) requestPopup(false);
++    if (page_) {
++        popupReads_.noteLayoutChange(popupRevision_);
++        requestPopup(false);
++    }
+     return S_OK;
+ }
+ 
+diff --git a/windows/src/tsf/text_service.h b/windows/src/tsf/text_service.h
+--- a/windows/src/tsf/text_service.h
++++ b/windows/src/tsf/text_service.h
+@@ -167,6 +167,7 @@
+         RECT anchor{};
+         uint64_t updatedAt = 0;
+         bool valid = false;
++        bool layoutUnavailable = false;
+         bool discardPage = false;
+     };
+     class CallbackScope;
+diff --git a/windows/src/tsf/tsf_contract.h b/windows/src/tsf/tsf_contract.h
+--- a/windows/src/tsf/tsf_contract.h
++++ b/windows/src/tsf/tsf_contract.h
+@@ -141,19 +141,33 @@
+     bool current(const PopupReadTicket &ticket) const {
+         return active_ && active_->serial == ticket.serial && active_->generation == ticket.generation;
+     }
+-    bool finish(const PopupReadTicket &ticket) {
++    void noteLayoutChange(uint64_t generation) {
++        if (active_ && active_->generation == generation && !pending_ && layoutRetryGeneration_ != generation) {
++            layoutChangedDuringRead_ = true;
++        }
++    }
++    bool finish(const PopupReadTicket &ticket, bool retryMissingLayout = false) {
+         if (!current(ticket)) return false;
++        if (retryMissingLayout && layoutChangedDuringRead_ && !pending_ && layoutRetryGeneration_ != ticket.generation) {
++            pending_ = ticket.generation;
++            layoutRetryGeneration_ = ticket.generation;
++        }
+         active_.reset();
++        layoutChangedDuringRead_ = false;
+         return true;
+     }
+     void cancel() {
+         pending_.reset();
+         active_.reset();
++        layoutRetryGeneration_.reset();
++        layoutChangedDuringRead_ = false;
+     }
+     bool active() const { return active_.has_value(); }
+     bool pending() const { return pending_.has_value(); }
+ private:
+     std::optional<uint64_t> pending_;
+     std::optional<PopupReadTicket> active_;
++    std::optional<uint64_t> layoutRetryGeneration_;
++    bool layoutChangedDuringRead_ = false;
+     uint64_t serial_ = 0;
+ };
+diff --git a/windows/tests/tsf_contract_test.cpp b/windows/tests/tsf_contract_test.cpp
+--- a/windows/tests/tsf_contract_test.cpp
++++ b/windows/tests/tsf_contract_test.cpp
+@@ -417,4 +417,46 @@
+           "repeated cancellation also drops pending-only work without reviving callbacks");
+ }
+ 
++void popupMissingLayoutRetryContract() {
++    PopupReadGate gate;
++    gate.request(1, true);
++    const auto first = gate.begin();
++    for (int i = 0; i < 100; ++i) gate.noteLayoutChange(1);
++    check(first && gate.finish(*first, true) && gate.pending(),
++          "a missing first anchor with new layout requests one follow-up");
++    const auto retry = gate.begin();
++    gate.noteLayoutChange(1);
++    check(retry && retry->generation == 1 && gate.finish(*retry, true) && !gate.pending(),
++          "reentrant layout during the follow-up cannot loop");
++
++    gate.request(2, true);
++    const auto staleLayout = gate.begin();
++    gate.noteLayoutChange(1);
++    check(staleLayout && gate.finish(*staleLayout, true) && !gate.pending(),
++          "layout from a different revision does not trigger a follow-up");
++
++    gate.request(3, true);
++    const auto validAnchor = gate.begin();
++    gate.noteLayoutChange(3);
++    check(validAnchor && gate.finish(*validAnchor) && !gate.pending(),
++          "publishing a valid anchor does not schedule another read");
++
++    gate.request(4, true);
++    const auto older = gate.begin();
++    gate.noteLayoutChange(4);
++    gate.request(5, true);
++    const bool completed = older && gate.finish(*older, true);
++    const auto newer = gate.begin();
++    check(completed && newer && newer->generation == 5,
++          "the latest candidate page wins over a missing anchor in the previous page");
++    gate.noteLayoutChange(5);
++    gate.cancel();
++    check(newer && !gate.finish(*newer, true) && !gate.begin(),
++          "a lost or replaced focus cannot resurrect the old page");
++    gate.request(6, true);
++    const auto afterCancel = gate.begin();
++    check(afterCancel && gate.finish(*afterCancel, true) && !gate.pending(),
++          "the new focus does not inherit an old layout notification");
++}
++
+ void serialQueueWorkContract() {
+@@ -823,6 +865,7 @@
+     candidateStyleContract();
+     candidateInkBatchContract();
+     popupReadGateContract();
++    popupMissingLayoutRetryContract();
+     serialQueueWorkContract();
+     cancelledPopupReadContinuationContract();
+     serialQueueEpochFailureContract();
