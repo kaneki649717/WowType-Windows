@@ -6,6 +6,7 @@ name: WowType Windows TSF preview v2
     paths:
       - .github/workflows/wowtype-tsf-preview.yml
       - docs/patches/wowtype-tsf-*.patch
+      - scripts/apply-tsf-preview.mjs
       - windows/src/tsf/host_candidate_list.h
       - windows/src/tsf/text_service_preview.inc
 
@@ -27,7 +28,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Apply and verify the tested baseline and preview changes
+      - name: Apply and verify baseline and preview changes
         shell: bash
         run: |
           set -euo pipefail
@@ -37,18 +38,9 @@ jobs:
             git apply --index --whitespace=error-all "$patch"
           done
           test "$(git hash-object windows/src/tsf/text_service.cpp)" = 17fba8da22e01a635d322fd6efaceb44e70a4c39
-          host=docs/patches/wowtype-tsf-host-and-first-key.patch
-          motion=docs/patches/wowtype-tsf-owned-popup-motion.patch
-          regressions=docs/patches/wowtype-tsf-preview-regression.patch
-          test "$(git hash-object "$host")" = dba27e81afc0e70f1389e2d212407ed1d8c9ffba
-          test "$(git hash-object "$motion")" = b579a39d3646ab47637bd08f38846f91976d2d9c
-          # Normalize the imported diff headers and two context lines, never added source lines.
-          sed 's/^ diff --git /diff --git /' "$host" | git apply --index --recount --whitespace=error-all -
-          sed -E -e 's/^( {5}return SystemParametersInfoW\(SPI_GETCLIENTAREAANIMATION, 0, \&enabled, 0\) \&\& enabled) != FALSE;$/\1;/' \
-            -e 's/^ ( {55}work\.bottom - position\.height\) - position\.y\);)$/\1/' "$motion" | git apply --index --recount --whitespace=error-all -
-          git apply --index --recount --whitespace=error-all "$regressions"
-          git diff --cached --check
+          node scripts/apply-tsf-preview.mjs
           git diff --cached --stat
+          git diff --cached --check
       - name: Verify bundled dictionary and model data
         shell: bash
         run: |
