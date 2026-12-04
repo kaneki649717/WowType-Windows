@@ -8,6 +8,7 @@ const inputs = [
   ['docs/patches/wowtype-tsf-host-and-first-key.patch', 'dba27e81afc0e70f1389e2d212407ed1d8c9ffba'],
   ['docs/patches/wowtype-tsf-owned-popup-motion.patch', 'b579a39d3646ab47637bd08f38846f91976d2d9c'],
   ['docs/patches/wowtype-tsf-preview-regression.patch', '1eae9b2f48cbf04f453ffd8b092a3575c3511886'],
+  ['docs/patches/wowtype-tsf-cold-composition-contract.patch', '2472a8bb49e10a45fec10e94ebf6b143ddfd96a7'],
 ];
 const allowed = new Set([
   'windows/src/common/composer.cpp', 'windows/src/tsf/register.cpp',
