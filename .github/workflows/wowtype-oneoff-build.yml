@@ -1,4 +1,4 @@
-name: WowType x64 test build (no upload)
+name: WowType x64 test build (upload 1d)
 
 'on':
   push:
@@ -6,7 +6,6 @@ name: WowType x64 test build (no upload)
       - fix/windows-tsf-focus-reentry-0714
     paths:
       - .github/workflows/wowtype-oneoff-build.yml
-      - windows/Dockerfile.cross
 
 permissions:
   contents: read
@@ -40,7 +39,7 @@ jobs:
             exit 1
           fi
           if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
-                "$(git rev-parse 'HEAD^')" != '24727c679e8938da52f5442df475828ffc04b4f2' ]]; then
+                "$(git rev-parse 'HEAD^')" != 'c2a42aff2156cb6e5a90e744e9a18d625b9d2ba1' ]]; then
             echo 'Unexpected source commit or parent; stopping before building.' >&2
             exit 1
           fi
@@ -107,15 +106,33 @@ jobs:
           python3 scripts/test-config-contract.py
           BUILD
 
-      - name: Verify installer without uploading it
+      - name: Stage only the checked test installer
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/wowtype-oneoff/dist/windows"
-          installer=WowType-0.7.14-windows-x64-setup.exe
-          test -f "$installer" && test -s "$installer" && test ! -L "$installer"
+          work="$RUNNER_TEMP/wowtype-oneoff"
+          source_exe="$work/dist/windows/WowType-0.7.14-windows-x64-setup.exe"
+          test -s "$source_exe" && test ! -L "$source_exe" || exit 1
+          mkdir "$work/artifact"
+          installer="WowType-0.7.14-TSF-test-${GITHUB_SHA:0:8}-windows-x64-setup.exe"
+          cp -- "$source_exe" "$work/artifact/$installer"
+          cd "$work/artifact"
+          sha256sum -- "$installer" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
           {
             printf 'Workflow checkout: %s\n' "$GITHUB_SHA"
-            printf 'Installer size: %s bytes\n' "$(stat --format='%s' -- "$installer")"
-            sha256sum -- "$installer"
-            printf 'Unsigned test build. No installer uploaded. Windows desktop behavior was not tested.\n'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+            printf 'Base source: 8432b384311d51fc014edf667be8d8e2d7578056\n'
+            printf 'TSF focus patch: e920ce27e497130529ea469d4bd5d87fb43415d4\n'
+            printf 'TSF candidate layout patch: 371026043cd276c0858e6b930001930f4c685ecd\n'
+            printf 'Unsigned test build. Windows 11 desktop behavior was not tested.\n'
+            cat SHA256SUMS
+          } > build-info.txt
+          cat build-info.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the test package for one day
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wowtype-windows-x64-tsf-test
+          path: ${{ runner.temp }}/wowtype-oneoff/artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
