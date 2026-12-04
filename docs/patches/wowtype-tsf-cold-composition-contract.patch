@@ -1,0 +1,24 @@
+diff --git a/windows/tests/composer_test.cpp b/windows/tests/composer_test.cpp
+--- a/windows/tests/composer_test.cpp
++++ b/windows/tests/composer_test.cpp
+@@ -1340,8 +1340,16 @@
+-        // 词库还没载入：字母交给应用，载入以后照常打字
++        // 词库还没载入：拼音先进编辑区，加载后继续同一次组字。
+         FakeClient client;
+         Composer c(nullptr, &client);
+-        check(!c.handle(KeyInput::character('n')) && !c.isComposing(), "没有词库时字母交给应用");
++        check(!c.handle(KeyInput::character(' ')) && !c.isComposing(), "cold idle Space is not swallowed");
++        check(c.handle(KeyInput::character('n')) && c.input() == "n" && client.committed.empty(),
++              "cold Chinese input keeps the first letter in preedit");
+         c.setEngine(engine);
+-        type(c, "nihao ");
+-        check(client.committed == "你好", "载入词库后照常打字", client.committed);
++        type(c, "ihao ");
++        check(client.committed == "你好", "engine readiness preserves the first letter", client.committed);
++
++        FakeClient latin;
++        Composer english(nullptr, &latin);
++        english.switchMode(Composer::Mode::English);
++        check(!english.handle(KeyInput::character('n')) && !english.isComposing() && latin.committed.empty(),
++              "explicit English mode still passes Latin through before the engine is ready");
+     }
