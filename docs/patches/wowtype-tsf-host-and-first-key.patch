@@ -1,0 +1,240 @@
+diff --git a/windows/src/common/composer.cpp b/windows/src/common/composer.cpp
+--- a/windows/src/common/composer.cpp
++++ b/windows/src/common/composer.cpp
+@@ -165,12 +165,14 @@
+         // 英文模式：按键原样交给应用；汉字后面打字母、数字要补空格时会话连空格一起上屏
+         return sendToSession(key);
+     }
+     const bool composing = isComposing();
+     if (!engine_ && !composing) {
+-        // 词库还在后台载入：先什么都不吃，字母原样给应用
+-        return false;
++        // The core supports preedit without an engine and keeps it when the engine attaches.
++        // Start only with a normal letter; keep the old passthrough for other idle keys.
++        if (!key.isLetter() || key.hasShortcutModifier() || (key.modifiers & mod::caps)) return false;
+     }
+     if (key.hasShortcutModifier()) {
+         // 先问会话：打字途中 Ctrl+Delete、Ctrl+退格忘掉光标处学错的词。别的快捷键交给应用，
+         // 没在打字时会话借这一下知道应用里的字可能变了（上文作废）
+diff --git a/windows/src/tsf/register.cpp b/windows/src/tsf/register.cpp
+--- a/windows/src/tsf/register.cpp
++++ b/windows/src/tsf/register.cpp
+@@ -24,6 +24,7 @@
+     &GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+     // Windows 8 起：沉浸式应用（UWP、开始菜单的搜索框）里也能用；任务栏的输入指示器
+     &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
++    &GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+     &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+     // 不经 COM 激活也能载入（有的进程没初始化 COM）
+     &GUID_TFCAT_TIPCAP_COMLESS,
+diff --git a/windows/src/tsf/text_service.h b/windows/src/tsf/text_service.h
+--- a/windows/src/tsf/text_service.h
++++ b/windows/src/tsf/text_service.h
+@@ -23,5 +23,6 @@
+ #include "../common/voice.h"
+ #include "candidate_window.h"
++#include "host_candidate_list.h"
+ #include "tsf_contract.h"
+ 
+ namespace wowtype::tsf {
+@@ -164,7 +165,8 @@
+     struct PopupResult {
+         std::shared_ptr<PopupRequest> request;
+         Microsoft::WRL::ComPtr<ITfContextView> view;
++        HWND owner = nullptr;
+         RECT anchor{};
+         uint64_t updatedAt = 0;
+         bool valid = false;
+@@ -179,6 +181,10 @@
+     };
+ 
+     void sync();
++    bool reconcileKeyFocus(ITfContext *context);
++    void watchColdEngine();
++    void stopWatchingEngine();
++    void pollColdEngine();
+     bool processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam);
+     bool processKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam);
+@@ -195,6 +201,9 @@
+     void invalidatePopup(bool animate = false);
+     void readPopup();
+     void publishPopup();
++    void endHostCandidates();
++    void syncHostCandidates();
++    bool nativeCandidatesAllowed() const;
+     bool popupCurrent(const PopupRequest &request) const;
+     bool popupInteractive() const;
+@@ -264,6 +273,17 @@
+     std::unique_ptr<Composer> composer_;
+     std::unique_ptr<CandidateWindow> window_;
++    Microsoft::WRL::ComPtr<HostCandidateList> hostCandidates_;
++    Microsoft::WRL::ComPtr<ITfUIElementMgr> hostCandidateManager_;
++    Microsoft::WRL::ComPtr<ITfContext> hostCandidateContext_;
++    DWORD hostCandidateId_ = 0;
++    uint64_t hostCandidateEpoch_ = 0, hostCandidateFocus_ = 0, hostCandidateRevision_ = 0;
++    uint64_t hostCandidateFailedRevision_ = 0;
++    bool hostVisibilityDirty_ = false;
++    bool uiElementOnly_ = false;
++    FocusReadIdentity engineReadyIdentity_{};
++    ULONGLONG engineReadyDeadline_ = 0;
+     LangBarButton *langBar_ = nullptr;
+     uint64_t configGeneration_ = 0;
+     /// 上一次用 WowType 的顶层窗口（WindowMode）；还没有是 nullptr
+ diff --git a/windows/src/tsf/text_service.cpp b/windows/src/tsf/text_service.cpp
+--- a/windows/src/tsf/text_service.cpp
++++ b/windows/src/tsf/text_service.cpp
+@@ -44,6 +44,7 @@
+ constexpr UINT_PTR kTranslateTimer = 1;
+ constexpr UINT_PTR kModeHintTimer = 2;
+ constexpr UINT_PTR kVoiceTimer = 3;
++constexpr UINT_PTR kEngineReadyTimer = 4;
+ /// 互译时每 50 毫秒取一次结果（和 macOS 一样）
+ constexpr UINT kTranslatePollMs = 50;
+@@ -303,7 +304,7 @@
+     return ActivateEx(threadMgr, clientId, 0);
+ }
+ 
+-STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId, DWORD) {
++STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId, DWORD flags) {
+     if (!threadMgr || wowtype_abi_version() / 1000 != WOWTYPE_ABI_VERSION_MAJOR) {
+         log(L"TSF activation rejected: missing thread manager or incompatible core ABI");
+         return E_FAIL;
+@@ -315,6 +316,14 @@
+     ++activationEpoch_;
+     activated_ = true;
+     threadMgr_ = threadMgr;
++    uiElementOnly_ = (flags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
++    ComPtr<ITfThreadMgrEx> extended;
++    DWORD activeFlags = 0;
++    if (SUCCEEDED(threadMgr_.As(&extended)) && SUCCEEDED(extended->GetActiveFlags(&activeFlags))) {
++        uiElementOnly_ = uiElementOnly_ || (activeFlags & TF_TMF_UIELEMENTENABLEDONLY) != 0;
++    }
+     BOOL focused = TRUE;
+     threadFocused_ = FAILED(threadMgr_->IsThreadFocus(&focused)) || focused != FALSE;
+     clientId_ = clientId;
+@@ -432,6 +442,7 @@
+     auto &host = EngineHost::instance();
+     CoreScope lock(*this);
+     threadFocused_ = false;
++    stopWatchingEngine();
+     activated_ = false;
+     sampleClipboardPending_ = false;
+     sampleClipboardReady_ = false;
+@@ -516,6 +527,7 @@
+ 
+ void TextService::setFocusContext(ITfContext *context) {
+     if (sameObject(focusContext_.Get(), context)) return;
++    stopWatchingEngine();
+     if (focusContext_ && layoutSinkCookie_ != TF_INVALID_COOKIE) {
+         ComPtr<ITfSource> source;
+         if (SUCCEEDED(focusContext_.As(&source))) source->UnadviseSink(layoutSinkCookie_);
+@@ -650,8 +662,8 @@
+ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam) {
+     auto &host = EngineHost::instance();
+     CoreScope lock(*this);
+-    if (!composer_ || !activated_ || !threadFocused_) {
++    if (!composer_ || !reconcileKeyFocus(context) || !composer_) {
+         return false;
+     }
+     const uint64_t focusSession = focusSession_;
+@@ -725,6 +737,7 @@
+             lastInserted_ = key->hasShortcutModifier() || !ascii ? 0 : *ascii;
+         }
+     }
++    if (eaten) watchColdEngine();
+     if (composer_->mode() != modeBefore) {
+         modeChanged();
+     }
+@@ -735,8 +748,8 @@
+ bool TextService::processKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam) {
+     auto &host = EngineHost::instance();
+     CoreScope lock(*this);
+-    if (!composer_ || !activated_ || !threadFocused_) {
++    if (!composer_ || !reconcileKeyFocus(context) || !composer_) {
+         return false;
+     }
+     const uint64_t focusSession = focusSession_;
+@@ -1069,6 +1082,7 @@
+         if (window_ && activated_ && threadFocused_) window_->animateCommit();
+     }
++    syncHostCandidates();
+     publishPopup();
+     if (!editQueue_.empty()) {
+         drainEdits();
+@@ -1183,7 +1197,11 @@
+             pageDirty_ = false;
+             popupRestorePending_ = false;
+         }
+-        if (result.valid) {
++        if (!nativeCandidatesAllowed() || (uiElementOnly_ && request.page.texts.empty())) {
++            if (!result.discardPage) popupRestorePending_ = false;
++            window_->hide();
++            if (hostCandidates_) hostCandidates_->nativeVisible(false);
++        } else if (result.valid) {
+             popupRestorePending_ = false;
+             anchor_ = result.anchor;
+             anchorView_ = result.view;
+@@ -1190,10 +1208,13 @@
+             anchorValid_ = true;
+             anchorUpdatedAt_ = result.updatedAt;
+-            window_->show(request.page, result.anchor, request.style, request.accent, request.theme);
+-            publishedEpoch_ = request.epoch;
+-            publishedFocus_ = request.focusGeneration;
+-            publishedRevision_ = request.ticket.generation;
++            window_->show(request.page, result.anchor, request.style, request.accent, request.theme, result.owner);
++            if (hostCandidates_) hostCandidates_->nativeVisible(window_->visible());
++            if (window_->visible() && popupCurrent(request)) {
++                publishedEpoch_ = request.epoch;
++                publishedFocus_ = request.focusGeneration;
++                publishedRevision_ = request.ticket.generation;
++            }
+         } else {
+             anchor_ = RECT{};
+             anchorView_.Reset();
+@@ -1199,6 +1220,7 @@
+             anchorValid_ = false;
+             anchorUpdatedAt_ = 0;
+             window_->hide();
++            if (hostCandidates_) hostCandidates_->nativeVisible(false);
+         }
+     }
+     popupReads_.finish(request.ticket, retryMissingLayout);
+@@ -1588,6 +1610,12 @@
+         }
+     }
+     if (!popupCurrent(*request)) return;
++    HWND viewWindow = nullptr;
++    if (result.view && FAILED(result.view->GetWnd(&viewWindow))) viewWindow = nullptr;
++    if (!viewWindow) viewWindow = GetFocus();
++    if (!popupCurrent(*request)) return;
++    result.owner = viewWindow ? GetAncestor(viewWindow, GA_ROOT) : nullptr;
+     result.layoutUnavailable = !result.valid && layoutMayRecover;
+     popupResult_ = std::move(result);
+     scheduleDeferred();
+@@ -1780,6 +1808,9 @@
+     ++focusSession_;
+     threadFocused_ = false;
++    pendingDown_.reset();
++    handledUp_.reset();
++    stopWatchingEngine();
+     around_ = Surroundings{};
+     sampleClipboardPending_ = false;
+     sampleClipboardReady_ = false;
+@@ -1839,6 +1870,10 @@
+     if (!window_) {
+         return;
+     }
++    if (id == kEngineReadyTimer) {
++        pollColdEngine();
++        return;
++    }
+     if (id == kModeHintTimer) {
+         window_->killTimer(kModeHintTimer);
+         if (modeHint_) {
+@@ -2008,4 +2043,6 @@
+     }
+ }
+ 
++#include "text_service_preview.inc"
++
+ } // namespace wowtype::tsf
