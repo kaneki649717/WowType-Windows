@@ -1,0 +1,117 @@
+diff --git a/windows/src/tsf/text_service.h b/windows/src/tsf/text_service.h
+--- a/windows/src/tsf/text_service.h
++++ b/windows/src/tsf/text_service.h
+@@ -291,5 +291,6 @@
+     std::optional<CandidatePage> page_;
+     bool pageDirty_ = false;
++    bool hostConversionPage_ = false;
+     bool modeHint_ = false;
+     bool popupRestorePending_ = false;
+diff --git a/windows/src/tsf/text_service.cpp b/windows/src/tsf/text_service.cpp
+--- a/windows/src/tsf/text_service.cpp
++++ b/windows/src/tsf/text_service.cpp
+@@ -977,6 +977,9 @@
+         window_->killTimer(kModeHintTimer);
+     }
+     modeHint_ = false;
++    hostConversionPage_ = page && composer_ && composer_->isComposing() &&
++                          composer_->openPanel() == Composer::Panel::None && !page->translate &&
++                          !page->texts.empty();
+     if (page) {
+         page_ = *page;
+@@ -1197,13 +1200,17 @@
+         retryMissingLayout = result.layoutUnavailable && !result.discardPage;
+         if (result.discardPage) {
+             page_.reset();
++            hostConversionPage_ = false;
+             pageDirty_ = false;
+             popupRestorePending_ = false;
+         }
++        // Restored conversions are exposed to the host only after the input-scope check.
++        const bool restored = std::exchange(popupRestorePending_, false);
++        if (restored && !result.discardPage) scheduleDeferred();
+         if (!nativeCandidatesAllowed() || (uiElementOnly_ && request.page.texts.empty())) {
+-            if (!result.discardPage) popupRestorePending_ = false;
+             window_->hide();
+             if (hostCandidates_) hostCandidates_->nativeVisible(false);
+         } else if (result.valid) {
+-            popupRestorePending_ = false;
+             anchor_ = result.anchor;
+@@ -1845,6 +1852,7 @@
+     CandidatePage hint;
+     hint.aux = narrow(modeTooltip());
+     page_ = hint;
++    hostConversionPage_ = false;
+     ++popupRevision_;
+     pageDirty_ = true;
+     modeHint_ = true;
+diff --git a/windows/src/tsf/text_service_preview.inc b/windows/src/tsf/text_service_preview.inc
+--- a/windows/src/tsf/text_service_preview.inc
++++ b/windows/src/tsf/text_service_preview.inc
+@@ -24,5 +24,5 @@
+ void TextService::syncHostCandidates() {
+-    const bool activePage = activated_ && threadFocused_ && focusContext_ && page_ &&
++    const bool activePage = activated_ && threadFocused_ && focusContext_ && page_ && hostConversionPage_ &&
+                             !page_->texts.empty() && !page_->translate && !popupRestorePending_;
+     if (!activePage) {
+         endHostCandidates();
+diff --git a/windows/src/tsf/candidate_window.cpp b/windows/src/tsf/candidate_window.cpp
+--- a/windows/src/tsf/candidate_window.cpp
++++ b/windows/src/tsf/candidate_window.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <utility>
+ 
+ #include "globals.h"
+ #include "../common/look.h"
+@@ -445,8 +446,10 @@
+     workArea_ = work;
+     const float scale = dpi_ / 96.0f;
+     const bool reveal = !wasVisible || page.cursor != page_.cursor || page.texts != page_.texts;
+-    CandidatePage oldLayoutPage = page_;
+-    oldLayoutPage.cursor = page.cursor;
+-    const bool contentChanged = !(oldLayoutPage == page);
++    const bool contentChanged = page_.texts != page.texts || page_.comments != page.comments ||
++                                page_.hasPrev != page.hasPrev || page_.hasNext != page.hasNext ||
++                                page_.expanded != page.expanded || page_.aux != page.aux ||
++                                page_.vertical != page.vertical || page_.labels != page.labels ||
++                                !(page_.translate == page.translate);
+     page_ = page;
+@@ -830,6 +833,7 @@
+     case WM_SETTINGCHANGE:
+         animate_ = animationsEnabled();
++        monitor_ = nullptr;
+         if (!animate_) { motion_.finish(); updateAnimation(); }
+         if (!positioning_ && motion_.interactive()) {
+             const CandidatePage page = page_;
+diff --git a/windows/tests/composer_test.cpp b/windows/tests/composer_test.cpp
+--- a/windows/tests/composer_test.cpp
++++ b/windows/tests/composer_test.cpp
+@@ -230,5 +230,24 @@
+     wowtype_engine_set_max_candidates(engine, 1000);
++    if (ownLexicon) {
++        FakeClient cold;
++        Composer c(nullptr, &cold);
++        check(c.handle(KeyInput::key('n')) && c.handle(KeyInput::key('i')) && cold.committed.empty() &&
++                  c.input() == "ni" && !cold.marked.empty(),
++              "cold Chinese first keys remain editable instead of leaking as Latin");
++        c.handle(KeyInput::key(keysym::backspace));
++        check(c.input() == "n", "cold preedit accepts Backspace");
++        type(c, "ihao");
++        c.setEngine(engine);
++        check(c.input() == "nihao" && !cold.texts().empty(), "ready engine attaches to the same composition");
++        c.handle(KeyInput::key(' '));
++        check(cold.committed == "你好", "cold preedit converts and commits as a single phrase", cold.committed);
++        FakeClient canceled;
++        Composer second(nullptr, &canceled);
++        check(!second.handle(KeyInput::key('a', mod::control)), "cold keyboard shortcuts are not swallowed");
++        type(second, "ni");
++        second.cancel();
++        second.setEngine(engine);
++        check(canceled.committed.empty() && canceled.marked.empty(), "canceled cold preedit never returns");
++    }
+     {
+         const auto english = dir / "english.txt";
+         std::ofstream(english, std::ios::binary) << "hello\niPhone\n";
