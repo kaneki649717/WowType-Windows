@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <msctf.h>
+#include <ctffunc.h>
 #include <oleauto.h>
 #include <wrl/client.h>
 
@@ -13,39 +14,59 @@
 #include <vector>
 
 #include "../common/composer.h"
-#include "../common/utf.h"
 #include "globals.h"
 
 namespace wowtype::tsf {
 
-// The host can retain this snapshot after EndUIElement. Disconnect its callback first.
-class HostCandidateList final : public ITfCandidateListUIElement {
+enum class HostCandidateAction { Select, Abort, CommitReading };
+
+// The host can retain this snapshot after EndUIElement. Disconnect its callbacks first.
+class HostCandidateList final : public ITfCandidateListUIElementBehavior,
+                                public ITfIntegratableCandidateListUIElement {
 public:
     explicit HostCandidateList(ITfDocumentMgr *document) : document_(document) { dllAddRef(); }
 
-    void replace(const CandidatePage &page) {
+    bool replace(const CandidatePage &page) {
         std::vector<std::wstring> next;
         next.reserve(page.texts.size());
         for (const auto &text : page.texts) next.push_back(widen(text));
-        if (next != strings_) {
+        const bool differentStrings = next != strings_;
+        const bool changed = differentStrings || composerSelection_ != page.cursor || numbers_ != page.labels;
+        if (differentStrings) {
             strings_ = std::move(next);
             pages_.clear();
         }
-        selection_ = page.cursor;
+        if (differentStrings || composerSelection_ != page.cursor) selection_ = page.cursor;
+        composerSelection_ = page.cursor;
+        numbers_ = page.labels;
+        return changed;
     }
-    void beginChoice(BOOL show) { if (!hasShowRequest_) nativeAllowed_ = show != FALSE; }
-    bool nativeAllowed() const { return nativeAllowed_; }
+    void beginChoice(BOOL show) {
+        if (!hasShowRequest_) nativeAllowed_ = show != FALSE;
+        beginDenied_ = show == FALSE;
+    }
+    bool nativeAllowed() const { return connected_ && !integrated_ && !beginDenied_ && nativeAllowed_; }
     void nativeVisible(bool visible) { nativeVisible_ = visible; }
-    void disconnect() { onShowChanged = {}; nativeVisible_ = false; }
+    void disconnect() {
+        connected_ = false;
+        onShowChanged = {};
+        onAction = {};
+        nativeVisible_ = false;
+    }
     std::function<void()> onShowChanged;
+    std::function<bool(HostCandidateAction, UINT)> onAction;
 
     STDMETHODIMP QueryInterface(REFIID iid, void **out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (iid != __uuidof(IUnknown) && iid != __uuidof(ITfUIElement) && iid != __uuidof(ITfCandidateListUIElement)) {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(ITfUIElement) ||
+            iid == __uuidof(ITfCandidateListUIElement) || iid == __uuidof(ITfCandidateListUIElementBehavior)) {
+            *out = static_cast<ITfCandidateListUIElementBehavior *>(this);
+        } else if (iid == __uuidof(ITfIntegratableCandidateListUIElement)) {
+            *out = static_cast<ITfIntegratableCandidateListUIElement *>(this);
+        } else {
             return E_NOINTERFACE;
         }
-        *out = static_cast<ITfCandidateListUIElement *>(this);
         AddRef();
         return S_OK;
     }
@@ -66,17 +87,18 @@ public:
         return S_OK;
     }
     STDMETHODIMP Show(BOOL show) override {
+        if (!connected_) return S_FALSE;
         hasShowRequest_ = true;
-        const bool allowed = show != FALSE;
-        if (nativeAllowed_ != allowed) {
-            nativeAllowed_ = allowed;
-            if (onShowChanged) onShowChanged();
-        }
+        // A later explicit Show can change the manager's original choice.
+        const bool before = nativeAllowed();
+        beginDenied_ = false;
+        nativeAllowed_ = show != FALSE;
+        if (nativeAllowed() != before && onShowChanged) onShowChanged();
         return S_OK;
     }
     STDMETHODIMP IsShown(BOOL *out) override {
         if (!out) return E_POINTER;
-        *out = nativeVisible_ && nativeAllowed_ ? TRUE : FALSE;
+        *out = nativeVisible_ && nativeAllowed() ? TRUE : FALSE;
         return S_OK;
     }
     STDMETHODIMP GetUpdatedFlags(DWORD *out) override {
@@ -138,15 +160,65 @@ public:
         }
         return S_OK;
     }
+    STDMETHODIMP SetSelection(UINT index) override {
+        if (!connected_) return S_FALSE;
+        if (index >= strings_.size()) return E_INVALIDARG;
+        selection_ = static_cast<int>(index);
+        return S_OK;
+    }
+    STDMETHODIMP Finalize() override {
+        UINT index = 0;
+        if (strings_.empty()) return S_FALSE;
+        GetSelection(&index);
+        return enqueue(HostCandidateAction::Select, index);
+    }
+    STDMETHODIMP Abort() override { return enqueue(HostCandidateAction::Abort, 0); }
+    STDMETHODIMP SetIntegrationStyle(GUID style) override {
+        // GUID_INTEGRATIONSTYLE_SEARCHBOX in the Windows SDK, without an extra data import.
+        constexpr GUID searchStyle{0xe6d1bd11, 0x82f7, 0x4903, {0xae, 0x21, 0x1a, 0x63, 0x97, 0xcd, 0xe2, 0xeb}};
+        if (style != searchStyle) return E_NOTIMPL;
+        if (!connected_) return S_FALSE;
+        if (!integrated_) {
+            integrated_ = true;
+            if (onShowChanged) onShowChanged();
+        }
+        return S_OK;
+    }
+    STDMETHODIMP GetSelectionStyle(TfIntegratableCandidateListSelectionStyle *out) override {
+        if (!out) return E_POINTER;
+        *out = STYLE_ACTIVE_SELECTION;
+        return S_OK;
+    }
+    STDMETHODIMP OnKeyDown(WPARAM, LPARAM, BOOL *eaten) override {
+        if (!eaten) return E_POINTER;
+        // The regular TSF key sink already handles typing and number keys exactly once.
+        *eaten = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP ShowCandidateNumbers(BOOL *out) override {
+        if (!out) return E_POINTER;
+        *out = numbers_ ? TRUE : FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP FinalizeExactCompositionString() override { return enqueue(HostCandidateAction::CommitReading, 0); }
 
 private:
+    HRESULT enqueue(HostCandidateAction action, UINT index) {
+        if (!connected_ || !onAction) return S_FALSE;
+        return onAction(action, index) ? S_OK : S_FALSE;
+    }
     ~HostCandidateList() { dllRelease(); }
     LONG refs_ = 1;
     Microsoft::WRL::ComPtr<ITfDocumentMgr> document_;
     std::vector<std::wstring> strings_;
     std::vector<UINT> pages_;
     int selection_ = -1;
+    int composerSelection_ = -1;
+    bool numbers_ = true;
+    bool connected_ = true;
+    bool integrated_ = false;
     bool hasShowRequest_ = false;
+    bool beginDenied_ = false;
     bool nativeAllowed_ = true;
     bool nativeVisible_ = false;
 };
