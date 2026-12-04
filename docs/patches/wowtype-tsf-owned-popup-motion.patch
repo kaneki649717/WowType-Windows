@@ -1,0 +1,431 @@
+diff --git a/windows/src/tsf/candidate_window.h b/windows/src/tsf/candidate_window.h
+--- a/windows/src/tsf/candidate_window.h
++++ b/windows/src/tsf/candidate_window.h
+@@ -37,4 +37,4 @@
+     /// 画 page，放在 anchor（屏幕坐标里编辑区或光标的框）下面；放不下就放上面。
+     void show(const CandidatePage &page, const RECT &anchor, const CandidateStyle &style, const std::string &accentName,
+-              const std::string &themeName);
++              const std::string &themeName, HWND owner);
+     void hide(bool animate = false);
+@@ -76,6 +76,6 @@
+-    bool ensureWindow();
++    bool ensureWindow(HWND owner);
+     bool ensureResources();
+     void layout(float maxWidth, float maxHeight, bool revealCursor);
+-    void paint();
++    bool paint();
+     bool updateRegion(int width, int height);
+@@ -90,6 +90,13 @@
+     void showForgetMenu(LPARAM lParam);
+     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
++    static LRESULT CALLBACK dispatchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
+ 
+     HWND hwnd_ = nullptr;
++    HWND owner_ = nullptr;
++    HWND dispatch_ = nullptr;
++    bool announcedVisible_ = false;
++    bool paintRetry_ = false;
++    bool animate_ = false;
++    UINT animationInterval_ = 16;
+     static constexpr UINT kDeferredMessage = WM_APP + 0x157;
+diff --git a/windows/src/tsf/candidate_window.cpp b/windows/src/tsf/candidate_window.cpp
+--- a/windows/src/tsf/candidate_window.cpp
++++ b/windows/src/tsf/candidate_window.cpp
+@@ -19,5 +19,6 @@
+ namespace {
+ 
+ constexpr wchar_t kClassName[] = L"WowTypeCandidateWindow";
++constexpr wchar_t kDispatchClassName[] = L"WowTypeTsfDispatchWindow";
+ constexpr float kPad = 5.0f;
+@@ -51,6 +52,12 @@
+ bool animationsEnabled() {
+     BOOL enabled = FALSE;
+     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled != FALSE;
+ }
+ 
++uint64_t animationNow() {
++    LARGE_INTEGER counter{}, frequency{};
++    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return GetTickCount64();
++    return static_cast<uint64_t>(counter.QuadPart / frequency.QuadPart) * 1000 +
++           static_cast<uint64_t>((counter.QuadPart % frequency.QuadPart) * 1000 / frequency.QuadPart);
++}
++
+ bool contains(const D2D1_RECT_F &r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+@@ -60,13 +68,21 @@
+ CandidateWindow::~CandidateWindow() {
+     if (hwnd_) {
++        hide();
+         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+         DestroyWindow(hwnd_);
+     }
++    if (dispatch_) {
++        SetWindowLongPtrW(dispatch_, GWLP_USERDATA, 0);
++        DestroyWindow(dispatch_);
++    }
+ }
+ 
+-bool CandidateWindow::ensureWindow() {
++bool CandidateWindow::ensureWindow(HWND owner) {
+     ThreadDpiScope dpiScope;
+-    if (hwnd_) {
+-        return true;
++    if (hwnd_ && owner_ == owner) return true;
++    if (hwnd_) {
++        hide();
++        if (!DestroyWindow(hwnd_)) return false;
+     }
++    if (owner && !IsWindow(owner)) return false;
+     WNDCLASSEXW wc{};
+@@ -83,13 +99,15 @@
+     }
+     hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, kClassName, L"",
+-                            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_module, nullptr);
++                            WS_POPUP, 0, 0, 1, 1, owner, nullptr, g_module, nullptr);
+     if (!hwnd_) {
+         log(L"建候选框失败 " + std::to_wstring(GetLastError()));
+         return false;
+     }
++    owner_ = owner;
+     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+-    SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
++    opacity_ = 0;
++    SetLayeredWindowAttributes(hwnd_, 0, opacity_, LWA_ALPHA);
+     // Windows 11 上要圆角（Windows 10 不认这个属性，失败也没关系）
+@@ -371,8 +389,8 @@
+ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const CandidateStyle &style,
+-                           const std::string &accentName, const std::string &themeName) {
++                           const std::string &accentName, const std::string &themeName, HWND owner) {
+     ThreadDpiScope dpiScope;
+-    if (!ensureWindow()) return;
+-    const auto now = GetTickCount64();
+-    motion_.advance(now);
++    if (!ensureWindow(owner)) return;
++    motion_.advance(animationNow());
+     const bool wasVisible = visible();
++    if (!wasVisible) animate_ = animationsEnabled();
+     const RECT previousTarget = animationTarget_;
+@@ -393,7 +411,7 @@
+     themeName_ = themeName;
+     const HMONITOR selectedMonitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+-    MONITORINFO monitor{};
++    MONITORINFOEXW monitor{};
+     monitor.cbSize = sizeof monitor;
+-    if (!GetMonitorInfoW(selectedMonitor, &monitor)) { hide(); return; }
++    if (!GetMonitorInfoW(selectedMonitor, reinterpret_cast<MONITORINFO *>(&monitor))) { hide(); return; }
+     const RECT work = monitor.rcWork;
+@@ -418,5 +436,8 @@
+         monitor_ = selectedMonitor;
+         dpi_ = selectedDpi;
++        DEVMODEW mode{};
++        mode.dmSize = sizeof mode;
++        animationInterval_ = popupFrameInterval(EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) ? mode.dmDisplayFrequency : 0);
+     }
+     workArea_ = work;
+@@ -446,10 +467,13 @@
+     animationTarget_ = RECT{position.x, position.y, position.x + position.width, position.y + position.height};
+     const int direction = position.y >= anchor.bottom ? -1 : 1;
+     const int desiredOffset = direction * std::max(1, static_cast<int>(std::ceil(5 * scale)));
++    const int entrance = direction * std::max(1, static_cast<int>(std::ceil(10 * scale)));
+     caretMotionOffset_ = static_cast<float>(std::clamp<LONG>(position.y + desiredOffset, work.top,
+                                                        work.bottom - position.height) - position.y);
+     if (motion_.exiting()) motion_.rebase(static_cast<float>(previousTarget.top - animationTarget_.top));
+-    motion_.show(now, animationsEnabled(), caretMotionOffset_);
++    const auto offset = static_cast<float>(std::clamp<LONG>(position.y + entrance, work.top,
++                                                           work.bottom - position.height) - position.y);
++    motion_.show(animationNow(), animate_, offset);
+     if (target_) {
+@@ -473,10 +497,10 @@
+     if (popupNeedsPaint(wasVisible, pageChanged, accentChanged, themeChanged, previousDark != dark_,
+                         fontSizeChanged || styleChanged, layoutChanged, sizeChanged, surfaceChanged)) {
+-        InvalidateRect(hwnd_, nullptr, FALSE);
+-        if (!wasVisible || surfaceChanged) UpdateWindow(hwnd_);
++        if (hwnd_ && wasVisible) InvalidateRect(hwnd_, nullptr, FALSE);
+     }
+ }
+ 
+ void CandidateWindow::hide(bool animate) {
+     if (!hwnd_) return;
+-    motion_.hide(GetTickCount64(), animate && animationsEnabled());
++    motion_.hide(animationNow(), animate && animate_, caretMotionOffset_ * 0.65f);
+@@ -487,72 +511,105 @@
+ void CandidateWindow::animateCommit() {
+     if (!hwnd_) return;
+-    motion_.commit(GetTickCount64(), animationsEnabled(), caretMotionOffset_);
++    motion_.commit(animationNow(), animate_, caretMotionOffset_);
+     updateAnimation();
+ }
+ 
+ void CandidateWindow::updateAnimation(bool showWindow) {
+-    const auto now = GetTickCount64();
++    if (!hwnd_) return;
++    const auto now = animationNow();
+     motion_.advance(now);
+     if (motion_.active() && !animationTimer_) {
+-        animationTimer_ = SetTimer(hwnd_, kAnimationTimer, 16, nullptr) != 0;
++        animationTimer_ = SetTimer(hwnd_, kAnimationTimer, animationInterval_, nullptr) != 0;
+         if (!animationTimer_) motion_.finish();
+     }
+     if (!motion_.active() && animationTimer_) {
+         KillTimer(hwnd_, kAnimationTimer);
+         animationTimer_ = false;
+     }
+     const auto frame = motion_.frame(now);
+     if (!frame.visible) {
+-        ShowWindow(hwnd_, SW_HIDE);
++        if (visible()) ShowWindow(hwnd_, SW_HIDE);
++        if (std::exchange(announcedVisible_, false) && hwnd_)
++            NotifyWinEvent(EVENT_OBJECT_IME_HIDE, hwnd_, OBJID_CLIENT, CHILDID_SELF);
+         return;
+     }
++    const HWND drawingWindow = hwnd_;
++    const bool revealing = showWindow && !visible();
+     const BYTE alpha = static_cast<BYTE>(std::lround(std::clamp(frame.opacity, 0.0f, 1.0f) * 255));
+-    if (alpha != opacity_) {
+-        SetLayeredWindowAttributes(hwnd_, 0, alpha, LWA_ALPHA);
+-        opacity_ = alpha;
++    // Keep the old/blank backing surface transparent until the new first draw completes.
++    if (revealing) {
++        if (!SetLayeredWindowAttributes(drawingWindow, 0, 0, LWA_ALPHA)) { hide(); return; }
++        opacity_ = 0;
+     }
+     RECT rect = animationTarget_;
+     const int height = rect.bottom - rect.top;
+     rect.top = std::clamp(rect.top + static_cast<int>(std::lround(frame.offsetY)), workArea_.top,
+                           workArea_.bottom - height);
+     rect.bottom = rect.top + height;
+-    if (showWindow || !positioned_ || !EqualRect(&rect, &positionedRect_)) {
++    const bool moved = !positioned_ || !EqualRect(&rect, &positionedRect_);
++    if (showWindow || moved) {
+         const bool sameSize = positioned_ && rect.right - rect.left == positionedRect_.right - positionedRect_.left &&
+                               height == positionedRect_.bottom - positionedRect_.top;
+         const bool establishZOrder = showWindow || !positioned_;
+-        if (!SetWindowPos(hwnd_, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left, height,
+-                          SWP_NOACTIVATE | SWP_NOREDRAW | (sameSize ? SWP_NOSIZE : 0) |
++        if (!SetWindowPos(drawingWindow, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left, height,
++                          SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW | (sameSize ? SWP_NOSIZE : 0) |
+                           (showWindow ? SWP_SHOWWINDOW : 0) | (establishZOrder ? 0 : SWP_NOZORDER))) {
+-            motion_.hide(now, false);
+-            KillTimer(hwnd_, kAnimationTimer);
+-            animationTimer_ = false;
+-            ShowWindow(hwnd_, SW_HIDE);
+             positioned_ = false;
++            hide();
+             return;
+         }
++        if (hwnd_ != drawingWindow) return;
+         positionedRect_ = rect;
+         positioned_ = true;
+     }
++    if (revealing && !paint() && !paint()) { hide(); return; }
++    if (hwnd_ != drawingWindow) return;
++    if (alpha != opacity_ && SetLayeredWindowAttributes(drawingWindow, 0, alpha, LWA_ALPHA)) opacity_ = alpha;
++    if (revealing) {
++        announcedVisible_ = true;
++        NotifyWinEvent(EVENT_OBJECT_IME_SHOW, drawingWindow, OBJID_CLIENT, CHILDID_SELF);
++    } else if (moved && announcedVisible_) {
++        NotifyWinEvent(EVENT_OBJECT_IME_CHANGE, drawingWindow, OBJID_CLIENT, CHILDID_SELF);
++    }
+ }
+ 
+ void CandidateWindow::setTimer(UINT_PTR id, UINT ms) {
+-    if (ensureWindow()) {
+-        SetTimer(hwnd_, id, ms, nullptr);
+-    }
++    if (prepare()) SetTimer(dispatch_, id, ms, nullptr);
+ }
+ 
+ void CandidateWindow::killTimer(UINT_PTR id) {
+-    if (hwnd_) {
+-        KillTimer(hwnd_, id);
+-    }
++    if (dispatch_) KillTimer(dispatch_, id);
+ }
+ 
+-bool CandidateWindow::prepare() { return ensureWindow(); }
++bool CandidateWindow::prepare() {
++    if (dispatch_) return true;
++    WNDCLASSEXW wc{};
++    wc.cbSize = sizeof wc;
++    wc.lpfnWndProc = dispatchProc;
++    wc.hInstance = g_module;
++    wc.lpszClassName = kDispatchClassName;
++    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
++    dispatch_ = CreateWindowExW(0, kDispatchClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
++    if (!dispatch_) return false;
++    SetWindowLongPtrW(dispatch_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
++    return true;
++}
+ 
+ bool CandidateWindow::defer(std::function<void()> task) {
+     if (deferred_) return true;
+-    if (!hwnd_) return false;
++    if (!dispatch_) return false;
+     deferred_ = std::move(task);
+-    if (!PostMessageW(hwnd_, kDeferredMessage, 0, 0)) {
++    if (!PostMessageW(dispatch_, kDeferredMessage, 0, 0)) {
+         deferred_ = {};
+@@ -579,6 +635,6 @@
+-void CandidateWindow::paint() {
+-    if (!ensureResources()) {
+-        return;
+-    }
++bool CandidateWindow::paint() {
++    if (!hwnd_ || !ensureResources()) return false;
+     RECT client{};
+@@ -592,8 +648,8 @@
+         if (FAILED(d2d_->CreateHwndRenderTarget(props, hwndProps, target_.GetAddressOf()))) {
+-            return;
++            return false;
+         }
+     }
+     const Palette colors = palette(dark_, accentName_);
+-    if (!brush_ && FAILED(target_->CreateSolidColorBrush(colors.text, brush_.GetAddressOf()))) return;
++    if (!brush_ && FAILED(target_->CreateSolidColorBrush(colors.text, brush_.GetAddressOf()))) return false;
+@@ -632,6 +688,8 @@
+     target_->SetTransform(D2D1::Matrix3x2F::Identity());
+     target_->PopAxisAlignedClip();
+-    if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
++    if (FAILED(target_->EndDraw())) {
+         discardTarget();
++        return false;
+     }
++    return true;
+@@ -688,10 +746,30 @@
+-LRESULT CandidateWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
+-    ThreadDpiScope dpiScope;
+-    switch (message) {
+-    case kDeferredMessage: {
+-        auto task = std::move(deferred_);
+-        deferred_ = {};
+-        if (task) task();
+-        return 0;
++LRESULT CALLBACK CandidateWindow::dispatchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
++    auto *self = reinterpret_cast<CandidateWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
++    if (self) {
++        if (message == kDeferredMessage) {
++            auto task = std::exchange(self->deferred_, {});
++            if (task) task();
++            return 0;
++        }
++        if (message == WM_TIMER && self->onTimer) {
++            auto callback = self->onTimer;
++            callback(wParam);
++            return 0;
++        }
++    }
++    return DefWindowProcW(hwnd, message, wParam, lParam);
++}
++
++LRESULT CandidateWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
++    ThreadDpiScope dpiScope;
++    switch (message) {
++    case WM_NCDESTROY: {
++        const HWND destroyed = std::exchange(hwnd_, nullptr);
++        SetWindowLongPtrW(destroyed, GWLP_USERDATA, 0);
++        KillTimer(destroyed, kAnimationTimer);
++        if (std::exchange(announcedVisible_, false)) NotifyWinEvent(EVENT_OBJECT_IME_HIDE, destroyed, OBJID_CLIENT, CHILDID_SELF);
++        owner_ = nullptr;
++        animationTimer_ = positioned_ = paintRetry_ = false;
++        motion_ = PopupMotion{};
++        regionWidth_ = regionHeight_ = 0;
++        discardTarget();
++        return DefWindowProcW(destroyed, message, wParam, lParam);
+     }
+@@ -704,7 +782,14 @@
+     case WM_PAINT: {
+         PAINTSTRUCT ps;
+-        BeginPaint(hwnd_, &ps);
+-        paint();
+-        EndPaint(hwnd_, &ps);
++        const HWND paintingWindow = hwnd_;
++        BeginPaint(paintingWindow, &ps);
++        const bool drawn = paint();
++        EndPaint(paintingWindow, &ps);
++        if (drawn) {
++            paintRetry_ = false;
++        } else if (hwnd_ == paintingWindow && visible() && !paintRetry_) {
++            paintRetry_ = true;
++            InvalidateRect(paintingWindow, nullptr, FALSE);
++        }
+         return 0;
+@@ -755,26 +840,19 @@
+     case WM_TIMER:
+         if (wParam == kAnimationTimer) {
+-            if (!animationsEnabled()) motion_.finish();
+             updateAnimation();
+-            return 0;
+-        }
+-        if (onTimer) {
+-            onTimer(wParam);
+         }
+         return 0;
+     case WM_SETTINGCHANGE:
+-        if (!animationsEnabled()) { motion_.finish(); updateAnimation(); }
++        animate_ = animationsEnabled();
++        if (!animate_) { motion_.finish(); updateAnimation(); }
+         if (!positioning_ && motion_.interactive()) {
+             const CandidatePage page = page_;
+-            show(page, anchor_, style_, accentName_, themeName_);
++            show(page, anchor_, style_, accentName_, themeName_, owner_);
+         }
+         return 0;
+     case WM_DPICHANGED:
++        if (positioning_) return 0;
+         discardTarget();
+-        dpi_ = HIWORD(wParam) ? HIWORD(wParam) : 96;
+-        if (!positioning_ && motion_.interactive()) {
++        monitor_ = nullptr;
++        if (motion_.interactive()) {
+             const CandidatePage page = page_;
+-            show(page, anchor_, style_, accentName_, themeName_);
++            show(page, anchor_, style_, accentName_, themeName_, owner_);
+         }
+         return 0;
+diff --git a/windows/src/tsf/candidate_motion.h b/windows/src/tsf/candidate_motion.h
+--- a/windows/src/tsf/candidate_motion.h
++++ b/windows/src/tsf/candidate_motion.h
+@@ -20,4 +20,8 @@
+            layoutChanged || sizeChanged || surfaceChanged;
+ }
+ 
++inline unsigned popupFrameInterval(unsigned refreshHz) {
++    return refreshHz >= 60 && refreshHz <= 360 ? std::max(10u, 1000u / refreshHz) : 16u;
++}
++
+ enum class PopupMotionPhase { Hidden, Showing, Visible, Hiding, Committing };
+@@ -43,7 +47,9 @@
+         const auto elapsed = now >= started_ ? now - started_ : 0;
+         const float progress = duration_ ? static_cast<float>(elapsed) / duration_ : 1;
+         const float eased = popupSmoothStep(progress);
++        const float remaining = 1.0f - std::clamp(progress, 0.0f, 1.0f);
++        const float slide = phase_ == PopupMotionPhase::Showing ? 1.0f - remaining * remaining * remaining : eased;
+         return {fromOpacity_ + (toOpacity_ - fromOpacity_) * eased,
+-                fromOffset_ + (toOffset_ - fromOffset_) * eased, true, interactive()};
++                fromOffset_ + (toOffset_ - fromOffset_) * slide, true, interactive()};
+@@ -67,9 +73,9 @@
+-    void hide(std::uint64_t now, bool animate) {
++    void hide(std::uint64_t now, bool animate, float offset = 0.0f) {
+         advance(now);
+         if (!animate) { phase_ = PopupMotionPhase::Hidden; return; }
+         if (phase_ == PopupMotionPhase::Hidden || exiting()) return;
+         const auto current = frame(now);
+-        begin(PopupMotionPhase::Hiding, now, current, 0, current.offsetY, 140);
++        begin(PopupMotionPhase::Hiding, now, current, 0, offset, 140);
+     }
+diff --git a/windows/tests/tsf_contract_test.cpp b/windows/tests/tsf_contract_test.cpp
+--- a/windows/tests/tsf_contract_test.cpp
++++ b/windows/tests/tsf_contract_test.cpp
+@@ -789,4 +789,8 @@
+-    check(motionFrame.opacity == 0.5f && motionFrame.offsetY == -2.5f, "entrance reaches smooth midpoint after 70ms");
++    check(motionFrame.opacity == 0.5f && motionFrame.offsetY == -0.625f, "entrance moves early and eases toward the caret");
++    check(popupFrameInterval(0) == 16 && popupFrameInterval(60) == 16 &&
++              popupFrameInterval(90) == 11 && popupFrameInterval(120) == 10 && popupFrameInterval(240) == 10,
++          "animation samples fast displays without a global timer change");
+     motion.show(170, true, -5);
+@@ -852,3 +856,6 @@
+-    motion.hide(1400, true);
++    motion.hide(1400, true, -4);
++    check(motion.frame(1470).offsetY == -2 && motion.frame(1470).opacity == 0.5f,
++          "ordinary dismissal slides gently toward the caret as it fades");
+     motion.advance(1540);
