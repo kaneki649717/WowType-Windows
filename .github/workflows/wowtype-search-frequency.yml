@@ -1,0 +1,118 @@
+name: WowType Windows Search and personal frequency preview
+
+'on':
+  push:
+    branches: [fix/windows-search-personal-frequency]
+    paths:
+      - .github/workflows/wowtype-search-frequency.yml
+      - core/src/personal_picks.rs
+      - scripts/apply-personal-frequency.mjs
+      - scripts/apply-search-candidates.mjs
+      - scripts/preview-edit.mjs
+      - windows/src/tsf/host_candidate_list.h
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-search-frequency-v3
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare the exact preview source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == 'refs/heads/fix/windows-search-personal-frequency' && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          test -z "$(git status --porcelain)"
+          for patch in docs/patches/wowtype-0714-tsf-focus-reentry.patch docs/patches/wowtype-0714-search-candidate-layout.patch; do
+            git apply --index --whitespace=error-all "$patch"
+          done
+          test "$(git hash-object windows/src/tsf/text_service.cpp)" = 17fba8da22e01a635d322fd6efaceb44e70a4c39
+          node scripts/apply-tsf-preview.mjs
+          node scripts/apply-personal-frequency.mjs
+          node scripts/apply-search-candidates.mjs
+          git diff --cached --check
+          git diff --cached --stat
+      - name: Verify bundled dictionary and model data
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A checked=()
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) path=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) path="dist/data/$name" ;;
+              *) printf 'Unexpected manifest entry: %s\n' "$name" >&2; exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$path" && test ! -L "$path" || exit 1
+            [[ -z "${checked[$name]+present}" ]]
+            printf '%s  %s\n' "$digest" "$path" | sha256sum --check --strict
+            checked[$name]=1
+          done < dist/data/DATA-MANIFEST
+          test "${#checked[@]}" -eq 6
+      - name: Compile and test in the pinned Ubuntu image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-search-frequency"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-search-frequency-cross \
+            --file "$GITHUB_WORKSPACE/windows/Dockerfile.cross" "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-search-frequency-cross bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          bash windows/build-docker.sh
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          bash scripts/abi-smoke.sh
+          python3 scripts/test-config-contract.py
+          BUILD
+      - name: Stage and hash the checked installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-search-frequency"
+          source_exe="$work/dist/windows/WowType-0.7.14-windows-x64-setup.exe"
+          test -s "$source_exe" && test ! -L "$source_exe" || exit 1
+          mkdir "$work/artifact"
+          name="WowType-0.7.14-Search-Frequency-v3-${GITHUB_SHA:0:8}-windows-x64-setup.exe"
+          cp -- "$source_exe" "$work/artifact/$name"
+          cd "$work/artifact"
+          sha256sum -- "$name" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          {
+            printf 'Unsigned Windows x64 test build from %s.\n' "$GITHUB_SHA"
+            printf 'Includes Search candidate integration and cumulative confirmed-word preference.\n'
+            printf 'Existing dictionaries and history are kept; cumulative totals start with this build.\n'
+            printf 'The learning store saves learning.before-frequency.json before its first format upgrade. Reopen older app processes before testing.\n'
+            printf 'Automated checks and cross-build only; Windows 11 desktop behavior is not verified.\n'
+            cat SHA256SUMS
+          } | tee -a "$GITHUB_STEP_SUMMARY" > build-info.txt
+      - name: Upload the verified test ZIP
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wowtype-windows-x64-search-frequency-v3
+          path: ${{ runner.temp }}/wowtype-search-frequency/artifact/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
