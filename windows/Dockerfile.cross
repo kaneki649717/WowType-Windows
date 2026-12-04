@@ -6,13 +6,13 @@ RUN --mount=type=cache,id=wowtype-windows-dev-apt-archives,target=/var/cache/wow
     apt-get -o Acquire::Retries=10 update; \
     DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=10 -o Dir::Cache::archives=/var/cache/wowtype-apt install -y --no-install-recommends \
         ca-certificates=20261130ubuntu0.24.04.1 \
-        git=1:2.43.0-1ubuntu7.4 \
+        git=1:2.43.0-1ubuntu7.5 \
         ripgrep=14.1.0-1 \
         python3=3.12.3-0ubuntu2.1 \
         file=1:5.45-3build1 \
         build-essential=12.10ubuntu1 \
         pkg-config=1.8.1-2build1 \
-        libasound2-dev=1.2.11-1ubuntu0.5 \
+        libasound2-dev=1.2.11-1ubuntu0.6 \
         libx11-dev=2:1.8.7-1ubuntu0.1 \
         libxkbcommon-dev=1.6.0-1build1 \
         clang=1:18.0-59~exp2 \
@@ -26,14 +26,14 @@ RUN --mount=type=cache,id=wowtype-windows-dev-apt-archives,target=/var/cache/wow
         curl=8.5.0-2ubuntu10.16 \
         xz-utils=5.6.1+really5.4.5-1ubuntu0.4 \
         unzip=6.0-28ubuntu4.1 \
-        zip=3.0-13ubuntu0.2 \
+        zip=3.0-13ubuntu0.3 \
         nsis=3.09-4ubuntu1 \
         7zip=23.01+dfsg-11 \
         libfcitx5core-dev=5.1.7-1build3 \
         libfcitx5config-dev=5.1.7-1build3 \
         libfcitx5utils-dev=5.1.7-1build3 \
-        libicu74=74.2-1ubuntu3.1 \
-        libssl3t64=3.0.13-0ubuntu3.16 \
+        libicu74=74.2-1ubuntu3.2 \
+        libssl3t64=3.0.13-0ubuntu3.18 \
         libgssapi-krb5-2=1.20.1-6ubuntu2.12 \
         zlib1g=1:1.3.dfsg-3.1ubuntu2.3
 

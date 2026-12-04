@@ -6,6 +6,7 @@ name: WowType x64 test build (no upload)
       - fix/windows-tsf-focus-reentry-0714
     paths:
       - .github/workflows/wowtype-oneoff-build.yml
+      - windows/Dockerfile.cross
 
 permissions:
   contents: read
@@ -39,9 +40,8 @@ jobs:
             exit 1
           fi
           if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
-                "$(git rev-parse 'HEAD^')" != '63763153437dab40077855a7e6075130e681e146' ||
-                "$(git diff-tree --no-commit-id --name-only -r HEAD)" != '.github/workflows/wowtype-oneoff-build.yml' ]]; then
-            echo 'Unexpected source commit, parent, or changed files; stopping before building.' >&2
+                "$(git rev-parse 'HEAD^')" != '24727c679e8938da52f5442df475828ffc04b4f2' ]]; then
+            echo 'Unexpected source commit or parent; stopping before building.' >&2
             exit 1
           fi
 
