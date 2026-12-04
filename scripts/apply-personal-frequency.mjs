@@ -65,7 +65,7 @@ fn exact_pick_count(picks: &personal_picks::Picks, c: &Candidate) -> u64 {
 fn exact_pick_candidate(c: &Candidate) -> bool {
     c.features.coverage_score >= 1.0`);
   s.replace('fn dedupe_by_text(candidates: Vec<Candidate>) -> Vec<Candidate> {\n    let mut best:', 'fn dedupe_by_text(candidates: Vec<Candidate>, counts: &RwLock<personal_picks::Picks>) -> Vec<Candidate> {\n    let counts = counts.read().ok();\n    let count = |c: &Candidate| counts.as_ref().map_or(0, |picks| exact_pick_count(picks, c));\n    let mut best:');
-  s.replace('                if candidate.score > slot.get().score {', '                let preference = count(&candidate).cmp(&count(slot.get()));\n                if preference.is_gt() || (preference.is_eq() && candidate.score > slot.get().score) {');
+  s.replace('\n            Entry::Occupied(mut slot) => {\n                if candidate.score > slot.get().score {', '\n            Entry::Occupied(mut slot) => {\n                let preference = count(&candidate).cmp(&count(slot.get()));\n                if preference.is_gt() || (preference.is_eq() && candidate.score > slot.get().score) {');
   s.replace('    #[test]\n    fn engine_start_learn_peer_refresh_does_not_readd_remote_counts() {', `    #[test]
     fn cumulative_picks_rank_first_after_ages_restart_and_peer_undo() {
         let directory = Directory::new();
@@ -124,7 +124,7 @@ edit('core/src/learning_store.rs', (s) => {
   s.replace('            let through=state.apply(actor.slot,actor.epoch,&events)?;let changed=!events.is_empty()&&before!=(actor.epoch,through);', `            let backup=directory.join(PRE_FREQUENCY_BACKUP);
             let previous=if !state.frequency_format && events.iter().any(|event|matches!(&event.operation, Operation::Change(Change::PersonalPick{..}))) && !backup.try_exists()? {Some(state.encode()?)}else{None};
             let through=state.apply(actor.slot,actor.epoch,&events)?;let changed=!events.is_empty()&&before!=(actor.epoch,through);
-            // Older writers reject format 2; keep the exact pre-migration state before publishing it.
+            // Older writers reject format 2; keep the pre-migration state before publishing it.
             if changed && state.frequency_format {if let Some(previous)=previous{atomic_write(&backup,&previous)?;}}`);
   s.replace('            Change::Pair{prev,cur,before,after}=>{\n', `            Change::PersonalPick{word,at_ms,undo}=>{
                 if !personal_picks::eligible(&word) || self.snapshot.forgotten.get(&word).is_some_and(|cutoff| at_ms<=*cutoff) {return None;}
