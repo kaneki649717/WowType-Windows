@@ -75,3 +75,28 @@ fn v5_ranking_exact_syllable_reserve_does_not_clip_compatible_positive_prefix() 
     assert!(cs[0].features.prefix_completion > 0.0); assert_eq!(cs[0].features.typo_count, 0.0);
     e.save_learning().unwrap(); drop(e); std::fs::remove_dir_all(&dir).unwrap();
 }
+#[test]
+fn v5_ranking_ng_long_tail_survives_eighty_high_frequency_abbreviation_distractors() {
+    let mut tsv = String::from("ng\t嗯\t1000000000\nna ge\t那个\t900000000\nnan guo\t难过\t800000000\nnian gao\t年糕\t1\n");
+    for i in 0..80 {
+        let ch = char::from_u32(0x4e10 + i).unwrap();
+        tsv.push_str(&format!("nan guo\t南{ch}\t10000000\n"));
+    }
+    let lex = MemoryLexicon::from_tsv_str(&tsv).unwrap();
+    let e = Engine::new(Arc::new(lex), Arc::new(BigramLm::default())).with_config(EngineConfig {
+        beam: BeamConfig { beam_size: 64, max_expansions_per_state: 32, ..BeamConfig::default() },
+        max_candidates: 1000, prefix_candidates: 0, more_candidates: true, english_candidate: false, ..EngineConfig::default()
+    });
+    assert_eq!(e.input("niangao")[0].text, "年糕", "full reading proves the low-frequency fixture is valid");
+    let pool = e.query_plain("ng", true, now_ms()).unwrap();
+    assert!(!pool.iter().any(|c| c.text == "年糕"), "fixture must force recall outside the ordinary 32-entry expansion pool");
+    let candidates = e.input("ng");
+    let low = candidates.iter().find(|c| c.text == "年糕").expect("NG_ABBREV_LONG_TAIL must recall a compatible low-frequency word beyond the beam pool");
+    assert!(candidates.len() > 80, "actual total, not a five-item display page");
+    assert_eq!(low.consumed, 2); assert_eq!(low.features.coverage_score, 1.0);
+    assert!(low.features.full_jianpin > 0.0); assert_eq!(low.features.prefix_completion, 0.0);
+    assert_eq!(low.features.typo_count, 0.0); assert!(!low.features.fuzzy);
+    let single = candidates.iter().position(|c| c.text == "嗯").expect("legal ng syllable is retained");
+    assert!(candidates.iter().position(|c| c.text == "年糕").unwrap() < single, "unpicked compatible multi-character tail precedes unpicked single");
+    assert_eq!(e.personal_pick_count("年糕"), 0, "recall never fabricates learning");
+}
