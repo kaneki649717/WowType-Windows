@@ -1,0 +1,37 @@
+name: WowType v5 exact cold-source materialization check
+
+'on':
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-v5-cold-source-check.yml
+      - scripts/apply-cold-composer-v5.mjs
+      - scripts/apply-cold-host-v5.mjs
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v5-cold-source-check
+  cancel-in-progress: true
+jobs:
+  verify-exact-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Apply every current materializer in production order
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs
+          node scripts/apply-cold-composer-v5.mjs
+          node scripts/apply-cold-host-v5.mjs
+          git diff --cached --check
+          ! grep -q 'TSF5 cold seq=' windows/src/tsf/text_service.cpp
+          git diff --cached --binary | sha256sum
+          echo 'EXACT_SOURCE_CHECK=PASS COMPILE=NOT_RUN NATIVE_ACCEPTANCE=NOT_RUN'
