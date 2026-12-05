@@ -1,0 +1,66 @@
+name: WowType cumulative abbreviation old-behavior C ABI witness
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-v5-ranking-cabi-old-red.yml
+      - windows/tests/personal_rank_cabi_test.cpp
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v5-ranking-cabi-old-red
+  cancel-in-progress: true
+jobs:
+  reproduce-real-selection-gap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize verified TSF fixes without the new ranking correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs
+          node scripts/apply-cold-composer-v5.mjs
+          node scripts/apply-cold-host-v5.mjs
+          node scripts/apply-install-cache-v5.mjs
+          git diff --cached --check
+      - name: Build real Rust library and independent Composer witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          cargo build --locked -p wowtype-core --no-default-features
+          mkdir -p build
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common \
+            windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp \
+            target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-before
+      - name: Require the selected-word abbreviation failure and intact controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          build/personal-rank-before > build/personal-rank-before.log 2>&1
+          result=$?
+          set -e
+          cat build/personal-rank-before.log
+          test "$result" -eq 1
+          grep -q '^FAIL ONE_PICK_BEIF_FIRST$' build/personal-rank-before.log
+          grep -q '^PASS ACTUAL_PAGE_RELATIVE_SELECTION_COMMITS_ONCE$' build/personal-rank-before.log
+          grep -q '^PASS ONE_PICK_FULL_FIRST$' build/personal-rank-before.log
+          grep -q '^PASS PRIVATE_CONFIRMATION_DOES_NOT_CREATE_A_PERSONAL_PICK$' build/personal-rank-before.log
+          echo 'OLD_CABI_BEHAVIOR_CONFIRMED=1 RANKING_CORRECTION_NOT_APPLIED=1'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cumulative-abbreviation-cabi-old-red
+          path: build/personal-rank-before.log
+          if-no-files-found: warn
+          retention-days: 3
