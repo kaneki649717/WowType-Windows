@@ -98,6 +98,37 @@ public:
     void STDMETHODCALLTYPE PostHeapMinimize() override {}
 };
 
+// Registration observes EVERY GetInputScopes allocation, but is deliberately
+// bounded to that call and the following production cleanup. Registering across
+// the entire process also observes OleAut's unrelated SysAllocString cache in the
+// VT_BSTR negative tests; a correctly VariantCleared BSTR can remain cached and
+// CoRevokeMallocSpy then legitimately returns E_ACCESSDENIED, retaining the spy.
+// No cache is cleared/disabled, no allocation is replaced, and E_ACCESSDENIED is
+// NOT accepted as success: every narrow registration must revoke with S_OK.
+// See Microsoft's CoRevokeMallocSpy remarks and "Preparing to Use UMDH" (BSTR
+// caching). The product only owns the pointers in trackedScopes.
+AllocatorSpy *allocationSpy = nullptr; // Owned by main's ComPtr, never borrowed from COM.
+enum class Observation { idle, active, revokePending };
+Observation observation = Observation::idle;
+int spyRegistrations = 0, spyRevocations = 0;
+HRESULT beginScopeObservation() {
+    if (observation == Observation::active) return S_OK;
+    if (observation == Observation::revokePending || !allocationSpy) return E_UNEXPECTED;
+    const HRESULT hr = CoRegisterMallocSpy(allocationSpy);
+    check(hr == S_OK, "scope allocator spy registers hr=" + std::to_string(hr));
+    if (hr == S_OK) { observation = Observation::active; ++spyRegistrations; }
+    return hr;
+}
+void finishScopeObservation() {
+    if (observation != Observation::active) return;
+    const HRESULT hr = CoRevokeMallocSpy();
+    check(hr == S_OK, "scope allocator spy revokes cleanly hr=" + std::to_string(hr));
+    // E_ACCESSDENIED schedules an automatic revoke; never call Revoke twice for
+    // that registration. A failure remains a failed assertion, not a waiver.
+    observation = hr == S_OK ? Observation::idle : Observation::revokePending;
+    if (hr == S_OK) ++spyRevocations;
+}
+
 class Scope final : public ComObject<ITfInputScope> {
 public:
     Hooks &hooks;
@@ -116,6 +147,8 @@ public:
         ++reads;
         *out = nullptr;
         *count = reportedCount.value_or(static_cast<UINT>(values.size()));
+        const HRESULT observing = beginScopeObservation();
+        if (observing != S_OK) return observing;
         if (allocate) {
             *out = static_cast<InputScope *>(CoTaskMemAlloc(sizeof(InputScope) * std::max<size_t>(1, values.size())));
             if (!*out) return E_OUTOFMEMORY;
@@ -359,6 +392,7 @@ struct Fixture {
         hooks.target.clear(); hooks.callback = {};
         check(trackedScopes.empty(), "all provider scope allocations freed before fixture teardown");
         check(liveEditSessions == 0, "real EditSession lifetime balanced");
+        finishScopeObservation();
         boundaries = nullptr;
     }
     void run() { service.readSurroundings(context.Get()); }
@@ -525,11 +559,7 @@ int main() {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized)) { std::printf("FAIL CoInitializeEx hr=%ld\n", initialized); return 1; }
     auto spy = makeCom<AllocatorSpy>();
-    const HRESULT registered = CoRegisterMallocSpy(spy.Get());
-    if (registered != S_OK) {
-        std::printf("FAIL CoRegisterMallocSpy hr=%ld (allocator assertions cannot be skipped)\n", registered);
-        spy.Reset(); CoUninitialize(); return 1;
-    }
+    allocationSpy = spy.Get();
     try {
         validScopesAndNeighbors();
         metadataFailureMatrix();
@@ -540,14 +570,16 @@ int main() {
     } catch (...) { check(false, "unexpected nonstandard exception"); }
     check(trackedScopes.empty() && allocatedScopes == freedScopes, "every real COM scope allocation freed");
     check(liveObjects == 1 && liveEditSessions == 0, "all SDK provider/carrier/session objects released; only allocator spy remains");
+    check(observation == Observation::idle && spyRegistrations > 0 && spyRegistrations == spyRevocations,
+          "every scope observer registration was strictly revoked with S_OK");
     // If a regression leaked a scope allocation, release it only AFTER recording
     // failure so allocator-spy teardown is safe and cannot turn the test green.
     while (!trackedScopes.empty()) CoTaskMemFree(*trackedScopes.begin());
-    const HRESULT revoked = CoRevokeMallocSpy();
-    check(revoked == S_OK, "allocator spy revokes cleanly");
+    allocationSpy = nullptr;
     spy.Reset();
     check(liveObjects == 0, "no fixture COM object leaks");
     CoUninitialize();
+    std::printf("Scope allocator observations: %d registered, %d revoked; %d allocations, %d frees\n", spyRegistrations, spyRevocations, allocatedScopes, freedScopes);
     std::printf("Exact production InputScope COM integration: %d assertions, %d failures\n", assertions, failures);
     return failures ? 1 : 0;
 }
