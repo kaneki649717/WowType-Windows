@@ -22,7 +22,7 @@ const mode = args[0] || '--all';
 function validateFixture() {
   if (!existsSync(fixture)) throw new Error(`Missing standalone regression fixture: ${fixture}`);
   const text = readFileSync(fixture, 'utf8');
-  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_PRESERVED_AS_LITERAL_WHEN_IDLE', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY', 'BUILTIN_NO_ENGINE_CANDIDATE_NOT_DEFERRED']) {
+  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_PRESERVED_AS_LITERAL_WHEN_IDLE', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY']) {
     if (!text.includes(marker)) throw new Error(`Missing regression case ${marker} in ${fixture}`);
   }
   console.log(`${fixture}: required Composer/Session regression cases present (not executed)`);

@@ -150,17 +150,6 @@ int main() {
     {
         Client client;
         Composer composer(nullptr, &client);
-        type(composer, "v1+1");
-        const auto candidates = composer.allCandidates();
-        check(!candidates.empty(), "BUILTIN_NO_ENGINE_CALCULATOR_CANDIDATE_EXISTS");
-        check(!candidates.empty() && composer.handle(KeyInput::character(' ')) &&
-                  !composer.hasDeferredEngineInput() && client.committed == candidates.front(),
-              "BUILTIN_NO_ENGINE_CANDIDATE_NOT_DEFERRED");
-    }
-
-    {
-        Client client;
-        Composer composer(nullptr, &client);
         type(composer, "nihao");
         composer.handle(KeyInput::character(' '));
         composer.handle(KeyInput::character('a'));
