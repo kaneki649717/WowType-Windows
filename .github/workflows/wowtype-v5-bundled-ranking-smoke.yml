@@ -1,10 +1,12 @@
 name: WowType bundled lexicon abbreviation smoke
 
 'on':
+  workflow_dispatch:
   push:
     branches: [fix/windows-tsf-root-cause-v5]
     paths:
       - .github/workflows/wowtype-v5-bundled-ranking-smoke.yml
+      - scripts/apply-ranking-ng-v5.mjs
 permissions:
   contents: read
 concurrency:
