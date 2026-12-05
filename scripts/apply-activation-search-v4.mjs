@@ -4,8 +4,8 @@ import { edit } from './preview-edit.mjs';
 edit('windows/src/tsf/text_service.h', (s) => {
   s.replace('#include "host_candidate_list.h"', '#include "host_candidate_list.h"\n#include "keyboard_startup.h"');
   s.replace('    STDMETHODIMP OnSetFocus(BOOL) override { return S_OK; }', '    STDMETHODIMP OnSetFocus(BOOL foreground) override;');
-  s.replace('    void setKeyboardOpen(bool open);', '    HRESULT setKeyboardOpen(bool open);\n    void initializeKeyboardForInput(ITfContext *context);\n    void recordKeyGate(unsigned gate);');
-  s.replace('    bool activated_ = false;', '    bool activated_ = false;\n    KeyboardStartup keyboardStartup_;\n    unsigned lastKeyGate_ = ~0u;\n    unsigned lastCandidateRoute_ = ~0u;');
+  s.replace('    void setKeyboardOpen(bool open);', '    void initializeKeyboardForInput(ITfContext *context);\n    void recordKeyGate(unsigned gate);');
+  s.replace('    bool activated_ = false;', '    bool activated_ = false;\n    KeyboardStartup keyboardStartup_;\n    uint64_t keyboardFocusGeneration_ = 0;\n    unsigned lastKeyGate_ = ~0u;\n    unsigned lastCandidateRoute_ = ~0u;');
 });
 
 edit('windows/src/tsf/text_service.cpp', (s) => {
@@ -14,11 +14,22 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
   s.replace('        source->AdviseSink(__uuidof(ITfThreadMgrEventSink), static_cast<ITfThreadMgrEventSink *>(this),\n                           &threadMgrSinkCookie_);', '        const HRESULT managerSink = source->AdviseSink(__uuidof(ITfThreadMgrEventSink), static_cast<ITfThreadMgrEventSink *>(this),\n                           &threadMgrSinkCookie_);\n        tsfStatus(TsfStatus::ThreadSubscription, managerSink);');
   s.replace('        source->AdviseSink(__uuidof(ITfThreadFocusSink), static_cast<ITfThreadFocusSink *>(this),\n                           &threadFocusSinkCookie_);', '        const HRESULT focusSink = source->AdviseSink(__uuidof(ITfThreadFocusSink), static_cast<ITfThreadFocusSink *>(this),\n                           &threadFocusSinkCookie_);\n        tsfStatus(TsfStatus::FocusSubscription, focusSink);');
   s.replace('        keySinkAdvised_ =\n            SUCCEEDED(keystrokes->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink *>(this), TRUE));', '        const HRESULT keySink = keystrokes->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink *>(this), TRUE);\n        keySinkAdvised_ = SUCCEEDED(keySink);\n        tsfStatus(TsfStatus::KeySubscription, keySink);');
-  s.replace('    setKeyboardOpen(true);', '    // The shared compartment is initialized on the first eligible key, after\n    // Windows has associated the focused input context and foreground TIP.');
+  s.replace('    setKeyboardOpen(true);', '    // Initialize the shared compartment on the first eligible key, after\n    // Windows has associated the focused input context and foreground TIP.');
   s.replace('    activated_ = false;\n    sampleClipboardPending_ = false;', '    activated_ = false;\n    keyboardStartup_.deactivate();\n    tsfStatus(TsfStatus::Deactivation);\n    sampleClipboardPending_ = false;');
-  s.replace('void TextService::setKeyboardOpen(bool open) {', 'HRESULT TextService::setKeyboardOpen(bool open) {');
-  s.replace('        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &compartment))) {\n        return;\n    }', '        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &compartment))) {\n        return E_NOINTERFACE;\n    }');
-  s.replace('    compartment->SetValue(clientId_, &value);', '    const HRESULT hr = compartment->SetValue(clientId_, &value);\n    if (FAILED(hr)) return hr;\n    VARIANT observed;\n    VariantInit(&observed);\n    const HRESULT read = compartment->GetValue(&observed);\n    const bool matches = read == S_OK && observed.vt == VT_I4 && (observed.lVal != 0) == open;\n    VariantClear(&observed);\n    return matches ? S_OK : FAILED(read) ? read : E_FAIL;');
+  s.replace(`void TextService::setKeyboardOpen(bool open) {
+    ComPtr<ITfCompartmentMgr> compartments;
+    ComPtr<ITfCompartment> compartment;
+    if (!threadMgr_ || FAILED(threadMgr_.As(&compartments)) ||
+        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &compartment))) {
+        return;
+    }
+    VARIANT value;
+    VariantInit(&value);
+    value.vt = VT_I4;
+    value.lVal = open ? TRUE : FALSE;
+    compartment->SetValue(clientId_, &value);
+}
+`, '');
   const down = `    sync();
     if (keyboardDisabled(context) || !keyboardOpen()) {
         return false;
@@ -26,13 +37,19 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
     if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;
     readSurroundings(context);
     if (!inputReadCurrent({epoch, generation, focusSession}, context)) return false;`;
-  const gate = `    if (keyboardDisabled(context)) { recordKeyGate(2); return false; }
-    if (!inputReadCurrent({epoch, generation, focusSession}, context)) { recordKeyGate(3); return false; }
+  const gate = `    const auto currentKey = [&] {
+        const bool current = inputReadCurrent({epoch, generation, focusSession}, context);
+        return current && composer_ && keyboardFocus == keyboardFocusGeneration_;
+    };
+    if (keyboardDisabled(context)) { recordKeyGate(2); return false; }
+    if (!currentKey()) { recordKeyGate(3); return false; }
     readSurroundings(context);
-    if (!inputReadCurrent({epoch, generation, focusSession}, context)) { recordKeyGate(3); return false; }
+    if (!currentKey()) { recordKeyGate(3); return false; }
     initializeKeyboardForInput(context);
-    if (!inputReadCurrent({epoch, generation, focusSession}, context)) { recordKeyGate(3); return false; }
-    if (!keyboardOpen()) { recordKeyGate(4); return false; }
+    if (!currentKey()) { recordKeyGate(3); return false; }
+    const bool open = keyboardOpen();
+    if (!currentKey()) { recordKeyGate(3); return false; }
+    if (!open) { recordKeyGate(4); return false; }
     recordKeyGate(0);`;
   s.replace(down, '    sync();\n' + gate);
   s.replace(`    if (keyboardDisabled(context) || !keyboardOpen()) {
@@ -52,7 +69,9 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
     }
     const uint64_t focusSession = focusSession_;
     const uint64_t epoch = activationEpoch_;
+    const uint64_t keyboardFocus = keyboardFocusGeneration_;
     if (context`);
+  s.replace('    const auto &configuredVoiceKey = host.voice().key();', '    const uint64_t keyboardFocus = keyboardFocusGeneration_;\n    const auto &configuredVoiceKey = host.voice().key();');
   s.replace('        if (!nativeCandidatesAllowed() || (uiElementOnly_ && request.page.texts.empty())) {', `        const unsigned route = !nativeCandidatesAllowed() ? 1u : result.valid ? 2u : 3u;
         if (route != lastCandidateRoute_) {
             lastCandidateRoute_ = route;
@@ -85,5 +104,5 @@ edit('windows/src/tsf/text_service_preview.inc', (s) => {
 });
 
 edit('windows/test.sh', (s) => {
-  s.replace('"$OUT/wowtype-windows-tsf-contract-test"\n', '"$OUT/wowtype-windows-tsf-contract-test"\n"$CXX" "${FLAGS[@]}" windows/tests/keyboard_startup_test.cpp -o "$OUT/wowtype-keyboard-startup-test"\n"$OUT/wowtype-keyboard-startup-test"\n');
+  s.replace('\n"$OUT/wowtype-windows-tsf-contract-test"\n', '\n"$OUT/wowtype-windows-tsf-contract-test"\n"$CXX" "${FLAGS[@]}" windows/tests/keyboard_startup_test.cpp -o "$OUT/wowtype-keyboard-startup-test"\n"$OUT/wowtype-keyboard-startup-test"\n');
 });

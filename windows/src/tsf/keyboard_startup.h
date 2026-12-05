@@ -4,18 +4,21 @@
 
 namespace wowtype::tsf {
 
-// A new TIP must initialize the shared keyboard compartment after its first
-// real document and foreground ownership exist, not only during ActivateEx.
-// This is a one-shot bootstrap, NOT a policy to force Chinese on every focus.
+inline bool keyboardInitializationAllowed(bool active, bool ownsKeyboard, bool currentDocument,
+                                           bool disabled, bool knownScope, bool password) {
+    return active && ownsKeyboard && currentDocument && !disabled && knownScope && !password;
+}
+
+// One initialization per TIP activation, not a policy to force Chinese on focus.
+// Reserve before COM probes: callbacks during the probes must not start another
+// initialization. The caller must validate write permission AFTER those probes.
 class KeyboardStartup {
 public:
     void activate() { ++serial_; pending_ = true; writing_ = false; }
     void deactivate() { ++serial_; pending_ = false; writing_ = false; }
     bool pending() const { return pending_; }
-    std::optional<uint64_t> begin(bool active, bool ownsKeyboard, bool currentDocument,
-                                  bool disabled, bool knownScope, bool password) {
-        if (!pending_ || writing_ || !active || !ownsKeyboard || !currentDocument ||
-            disabled || !knownScope || password) return {};
+    std::optional<uint64_t> reserve() {
+        if (!pending_ || writing_) return {};
         writing_ = true;
         return serial_;
     }
