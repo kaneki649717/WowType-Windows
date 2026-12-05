@@ -1,0 +1,56 @@
+name: WowType cold Composer old-behavior reproducer
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-cold-contract-red.yml
+      - windows/tests/cold_engine_contract_test.cpp
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-cold-contract-red
+  cancel-in-progress: true
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize current v5 without a cold-confirmation fix
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          git diff --cached --check
+      - name: Build real portable core and Composer
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          cargo build --locked -p wowtype-core --no-default-features
+          mkdir -p build
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/cold_engine_contract_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/cold-engine-contract
+      - name: Require the behavioral assertion to fail - not compilation
+        run: |
+          set -euo pipefail
+          set +e
+          build/cold-engine-contract > build/cold-contract-before.txt 2>&1
+          result=$?
+          set -e
+          cat build/cold-contract-before.txt
+          test "$result" -eq 1
+          grep -q '^FAIL COLD_SPACE_RETAINS_PREEDIT$' build/cold-contract-before.txt
+          grep -q '^PASS EXPLICIT_ENGLISH_UNCHANGED$' build/cold-contract-before.txt
+          grep -q '^PASS READY_ENGINE_NORMAL_COMMIT_UNCHANGED$' build/cold-contract-before.txt
+          echo 'OLD_BEHAVIOR_REPRODUCED=1 THIS_IS_NOT_A_FIX=1'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cold-contract-old-behavior
+          path: build/cold-contract-before.txt
+          if-no-files-found: warn
+          retention-days: 3
