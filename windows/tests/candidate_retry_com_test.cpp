@@ -370,6 +370,24 @@ void reentrantVisibility(bool nested) {
         f.run(); check(f.updates() == 2, "current visibility success is not duplicated");
     }
 }
+void transientFocusSessionDoesNotAck() {
+    Fixture f;
+    f.manager->onUpdate = [&](DWORD) {
+        // Model only the focus-session identity boundary: all other captured
+        // fields and the same live element remain unchanged across this callback.
+        ++f.service.focusSession_;
+    };
+    f.run();
+    check(f.updates() == 1 && f.manager->begins == 1, "transient focus session changes during first successful Update");
+    f.manager->updateResult = E_FAIL; f.run();
+    check(f.updates() == 2, "outer success across a focus-session boundary does not acknowledge pending snapshot");
+    const int scheduled = f.service.deferredRequests;
+    f.run();
+    check(f.updates() == 3 && f.service.deferredRequests == scheduled,
+          "focus-session follow-up retries failure without an automatic hotloop");
+    f.manager->updateResult = S_OK; f.run(); f.run();
+    check(f.updates() == 4, "only success in current focus session acknowledges the snapshot");
+}
 void nestedSuccessMustNotResurrectDebt() {
     Fixture f;
     f.manager->onUpdate = [&](DWORD) { f.setPage("nested-success", false); f.run(); };
@@ -400,6 +418,7 @@ int main() {
         for (int transition = 0; transition < 3; ++transition) reentrantReplacement(transition);
         reentrantSameRevisionData(false); reentrantSameRevisionData(true);
         reentrantVisibility(false); reentrantVisibility(true);
+        transientFocusSessionDoesNotAck();
         nestedSuccessMustNotResurrectDebt();
         endIsIdempotent();
     } catch (const std::exception& error) { check(false, std::string("unexpected exception: ") + error.what()); }
