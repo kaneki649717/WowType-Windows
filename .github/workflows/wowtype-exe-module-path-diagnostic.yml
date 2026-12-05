@@ -1,0 +1,74 @@
+name: WowType unchanged EXE module-path causality check
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-exe-module-path-diagnostic.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  same-exe-environment-difference:
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [inherited, runtime-default]
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47515498902
+          name: internal-final-v5-installer-and-archive
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/exact-exe-environment-test
+      - name: Run unchanged EXE with exactly one child-environment difference
+        shell: pwsh
+        env:
+          ENVIRONMENT_CASE: ${{ matrix.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'exact-exe-environment-test'
+          $exe = Join-Path $root 'WowType-0.7.14-windows-x64-setup.exe'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ine 'c5cd69508b29d60e88ba6fa7c8f3d55d118ab96c14c73b7f230bd4f400aa4225') { throw 'EXE bytes differ from original failure' }
+          if (Test-Path "$env:ProgramFiles\WowType") { throw 'Expected fresh machine' }
+          $data = Join-Path $env:RUNNER_TEMP 'same-exe-isolated-data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          $info = New-Object Diagnostics.ProcessStartInfo
+          $info.FileName = $exe
+          $info.Arguments = '/S'
+          $info.UseShellExecute = $false
+          $info.RedirectStandardOutput = $true
+          $info.RedirectStandardError = $true
+          # Change this child only. Do not change a user's/global module path,
+          # execution policy, signing requirement, token, or permissions.
+          if ($env:ENVIRONMENT_CASE -eq 'runtime-default') { [void]$info.EnvironmentVariables.Remove('PSModulePath') }
+          $process = New-Object Diagnostics.Process
+          $process.StartInfo = $info
+          if (-not $process.Start()) { throw 'EXE did not start' }
+          $stdout = $process.StandardOutput.ReadToEndAsync()
+          $stderr = $process.StandardError.ReadToEndAsync()
+          if (-not $process.WaitForExit(180000)) { throw 'EXE timed out; no fallback or policy changes' }
+          $process.WaitForExit()
+          [void]$stdout.GetAwaiter().GetResult()
+          [void]$stderr.GetAwaiter().GetResult()
+          $code = $process.ExitCode
+          $key = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
+          $server = if (Test-Path $key) { [string](Get-Item $key).GetValue('') } else { '' }
+          "CASE=$env:ENVIRONMENT_CASE ORIGINAL_EXE_SHA256=c5cd69508b29d60e88ba6fa7c8f3d55d118ab96c14c73b7f230bd4f400aa4225 EXIT=$code TARGET_EXISTS=$(Test-Path "$env:ProgramFiles\WowType") COM_SERVER=$server DIAGNOSTIC_ONLY=1" | Tee-Object "$env:RUNNER_TEMP\same-exe-environment-result.txt"
+          if ($code -eq 0) {
+            Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+            if (-not (Test-Path "$env:ProgramFiles\WowType\data\lexicon.tsv.wcache" -PathType Leaf)) { throw 'Reported install success lacks bundled index' }
+          }
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: exact-exe-module-path-${{ matrix.environment }}
+          path: ${{ runner.temp }}/same-exe-environment-result.txt
+          if-no-files-found: warn
+          retention-days: 3
