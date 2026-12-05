@@ -1,5 +1,5 @@
 // Real Composer -> public C ABI -> Rust Session regression. No policy replica.
-// Build on the cloud runner only. Uses a synthetic dictionary and a fresh client.
+// The original behavioral red assertions also compile before the new API exists.
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -43,11 +43,21 @@ int main() {
         type(c, "nihao");
         check(c.input() == "nihao" && client.committed.empty(), "COLD_LETTERS_RETAINED");
         check(c.handle(KeyInput::character(' ')), "COLD_SPACE_HANDLED");
+        // This exact assertion is the original old-behavior red witness.
         check(client.committed.empty() && c.input() == "nihao" && c.isComposing(), "COLD_SPACE_RETAINS_PREEDIT");
         c.setEngine(engine);
         check(client.committed.empty(), "ATTACH_ENGINE_NEVER_COMMITS_BY_ITSELF");
+#ifdef WOWTYPE_COLD_DEFERRED
+        // Models only the host's explicit authorized action; setEngine is NOT it.
+        c.resumeDeferredEngineInput();
+#else
         c.handle(KeyInput::character(' '));
+#endif
         check(client.committed == "你好" && !c.isComposing(), "LATE_ENGINE_NO_RAW_OR_DUPLICATE_COMMIT");
+#ifdef WOWTYPE_COLD_DEFERRED
+        c.resumeDeferredEngineInput();
+        check(client.committed == "你好" && !c.hasDeferredEngineInput(), "AUTHORIZED_RESUME_IS_ONE_SHOT");
+#endif
     }
     {
         Client client;
@@ -55,6 +65,9 @@ int main() {
         type(c, "nihao ");
         c.handle(KeyInput::key(keysym::escape));
         c.setEngine(engine);
+#ifdef WOWTYPE_COLD_DEFERRED
+        c.resumeDeferredEngineInput();
+#endif
         check(client.committed.empty() && !c.isComposing(), "ESCAPE_CANCELS_COLD_CONFIRMATION");
     }
     {
@@ -63,6 +76,9 @@ int main() {
         type(c, "nihao");
         c.handle(KeyInput::key(keysym::returnKey));
         c.setEngine(engine);
+#ifdef WOWTYPE_COLD_DEFERRED
+        c.resumeDeferredEngineInput();
+#endif
         check(client.committed == "nihao" && !c.isComposing(), "EXPLICIT_RETURN_REMAINS_RAW_ONCE");
     }
     {
@@ -77,6 +93,25 @@ int main() {
         type(c, "nihao ");
         check(client.committed == "你好" && !c.isComposing(), "READY_ENGINE_NORMAL_COMMIT_UNCHANGED");
     }
+#ifdef WOWTYPE_COLD_DEFERRED
+    {
+        Client client;
+        Composer c(nullptr, &client);
+        type(c, "nihao a");
+        check(client.committed.empty(), "LATER_LETTER_NOT_PREMATURELY_COMMITTED");
+        c.setEngine(engine);
+        c.resumeDeferredEngineInput();
+        check(client.committed == "你好" && c.input() == "a", "SPACE_BOUNDARY_PRECEDES_LATER_LETTER");
+    }
+    {
+        Client client;
+        Composer c(nullptr, &client);
+        type(c, "nihao  ");
+        c.setEngine(engine);
+        c.resumeDeferredEngineInput();
+        check(client.committed == "你好 " && !c.isComposing(), "SECOND_ACCEPTED_SPACE_IS_NOT_LOST");
+    }
+#endif
     wowtype_engine_free(engine);
     std::error_code error;
     std::filesystem::remove_all(dir, error);
