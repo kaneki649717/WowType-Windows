@@ -178,9 +178,9 @@ void Composer::apply(const Config &config) {`);
     return handleComposing(key);`);
     s.replace('bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code, bool repeat) {\n    configure();',
               'bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code, bool repeat) {\n    fallbackDeferredEngineInput();\n    configure();');
-    // Privacy materialization refreshes hints before this observe operation.
-    s.replace('    raw.hints = updateInputHints();\n    followObserved(wowtype_session_key(session_, &raw));',
-              '    raw.hints = updateInputHints();\n    fallbackDeferredEngineInput();\n    followObserved(wowtype_session_key(session_, &raw));');
+    // Anchor inside the unique method header: the same hint tail also appears in observe().
+    s.replace('void Composer::otherModifierChanged() {\n    WowtypeKey raw{};',
+              'void Composer::otherModifierChanged() {\n    updateInputHints();\n    fallbackDeferredEngineInput();\n    WowtypeKey raw{};');
     s.replace('    if (target == mode()) {\n        return;\n    }\n    const int raw =',
               '    if (target == mode()) {\n        return;\n    }\n    fallbackDeferredEngineInput();\n    const int raw =');
     s.replace('void Composer::commitComposition() {\n    updateInputHints();\n    closeTool();',
@@ -199,7 +199,7 @@ void Composer::apply(const Config &config) {`);
               'void Composer::closeTool() {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
   });
 
-  // Keep the existing privacy regression aligned with the deferred local Space.
+  // Keep the existing privacy regression aligned with deferred local Space.
   edit('windows/tests/composer_test.cpp', s => {
     s.replace(`        FakeClient cold;
         cold.fieldHints = privateHints;
