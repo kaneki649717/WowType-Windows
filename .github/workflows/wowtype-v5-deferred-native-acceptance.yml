@@ -1,0 +1,186 @@
+name: WowType v5 deferred cold-input internal acceptance
+
+'on':
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - scripts/apply-cold-composer-v5.mjs
+      - scripts/apply-cold-host-v5.mjs
+
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v5-deferred-native-acceptance
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare current v5 and verified candidate retry correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = fix/windows-tsf-root-cause-v5
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs
+          node --check scripts/apply-cold-composer-v5.mjs
+          node --check scripts/apply-cold-host-v5.mjs
+          git diff --cached --check
+      - name: Verify all bundled data against the existing manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) file=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) file="dist/data/$name" ;;
+              *) exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$file" && test ! -L "$file"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+            count=$((count+1))
+          done < dist/data/DATA-MANIFEST
+          test "$count" -eq 6
+      - name: Prove old cold behavior red, apply fixes, and build the uninstrumented DLL
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/deferred-v5"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-deferred-v5 --file windows/Dockerfile.cross "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-deferred-v5 bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          cargo build --locked -p wowtype-core --no-default-features
+          mkdir -p build
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common \
+            windows/src/common/*.cpp windows/tests/cold_engine_contract_test.cpp \
+            target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/cold-before
+          set +e
+          build/cold-before > /workspace/build-logs/cold-before.log 2>&1
+          red=$?
+          set -e
+          cat /workspace/build-logs/cold-before.log
+          test "$red" -eq 1
+          grep -q '^FAIL COLD_SPACE_RETAINS_PREEDIT$' /workspace/build-logs/cold-before.log
+          grep -q '^PASS EXPLICIT_ENGLISH_UNCHANGED$' /workspace/build-logs/cold-before.log
+          grep -q '^PASS READY_ENGINE_NORMAL_COMMIT_UNCHANGED$' /workspace/build-logs/cold-before.log
+          node scripts/apply-cold-composer-v5.mjs
+          node scripts/apply-cold-host-v5.mjs
+          git diff --cached --check
+          ! grep -q 'TSF5 cold seq=' windows/src/tsf/text_service.cpp
+          git diff --cached --binary | sha256sum | tee /workspace/build-logs/materialized-source.sha256
+          c++ -std=c++17 -O0 -Wall -Wextra -DWOWTYPE_COLD_DEFERRED -Icore/include -Iwindows/src/common \
+            windows/src/common/*.cpp windows/tests/cold_engine_contract_test.cpp \
+            target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/cold-after
+          build/cold-after 2>&1 | tee /workspace/build-logs/cold-after.log
+          bash windows/build-docker.sh
+          bash windows/test.sh 2>&1 | tee /workspace/build-logs/composer-small.log
+          bash scripts/abi-smoke.sh
+          python3 scripts/test-config-contract.py
+          BUILD
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: internal-deferred-v5-payload-not-for-delivery
+          path: ${{ runner.temp }}/deferred-v5/dist/windows/WowType-0.7.14-windows-x64/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: deferred-v5-build-regression-logs
+          path: ${{ runner.temp }}/deferred-v5/logs/
+          if-no-files-found: warn
+          retention-days: 3
+  actual-windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: internal-deferred-v5-payload-not-for-delivery
+          path: ${{ runner.temp }}/deferred-payload
+      - name: Install the exact internal payload only on the disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'deferred-input-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n")
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$env:RUNNER_TEMP\deferred-payload\install.ps1" -Target "$env:ProgramFiles\WowType" 2>&1 | Tee-Object "$env:RUNNER_TEMP\deferred-install.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Official install failed; stop without any permission bypass' }
+          Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | Format-List
+      - name: Compile the unchanged cold sequence and candidate presentation probes
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_search_ui_probe.cpp /Fe:tsf-search-ui-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib dwmapi.lib
+          if errorlevel 1 exit /b 1
+      - name: Keep immediate cold failure red and exercise both native UI routes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $results = @()
+          & .\tsf-cold-start-probe.exe 2>&1 | Tee-Object "$env:RUNNER_TEMP\deferred-cold.txt"
+          $results += "cold=$LASTEXITCODE"
+          foreach ($control in @('edit','rich')) {
+            foreach ($show in @('native','host')) {
+              & .\tsf-search-ui-probe.exe --control $control --show $show --activate-once --hold-ms 0 2>&1 | Tee-Object "$env:RUNNER_TEMP\deferred-ui-$control-$show.txt"
+              $results += "$control-$show=$LASTEXITCODE"
+            }
+          }
+          $results | Tee-Object "$env:RUNNER_TEMP\deferred-native-results.txt"
+          if (@($results | Where-Object { $_ -notmatch '=0$' }).Count -gt 0) { throw 'Internal acceptance failed or blocked. Not deliverable.' }
+          exit 0
+      - name: Retain numeric states and fixed readiness markers only
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log'
+          if (Test-Path $log) {
+            Get-Content $log | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] (TSF4 event=\d+ hr=-?\d+ flags=\d+|词库载入好了)$' } | Tee-Object "$env:RUNNER_TEMP\deferred-status.txt"
+          }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: deferred-v5-actual-windows-evidence
+          path: |
+            ${{ runner.temp }}/deferred-cold.txt
+            ${{ runner.temp }}/deferred-ui-*.txt
+            ${{ runner.temp }}/deferred-native-results.txt
+            ${{ runner.temp }}/deferred-status.txt
+            ${{ runner.temp }}/deferred-install.txt
+          if-no-files-found: warn
+          retention-days: 3
