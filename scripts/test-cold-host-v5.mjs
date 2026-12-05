@@ -8,45 +8,22 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const paths = {
-  cpp: 'windows/src/tsf/text_service.cpp',
-  preview: 'windows/src/tsf/text_service_preview.inc',
-};
+const paths = { cpp: 'windows/src/tsf/text_service.cpp', preview: 'windows/src/tsf/text_service_preview.inc' };
 const sources = Object.fromEntries(Object.entries(paths).map(([key, relative]) => [key, readFileSync(resolve(root, relative), 'utf8')]));
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
 
-// Mask comments, ordinary literals, and raw literals without changing offsets
-// or newlines, so anchors cannot be satisfied by examples or quoted text.
+// Mask comments and literals without changing offsets or newlines.
 function codeMask(text) {
   const chars = text.split('');
-  const blank = (start, end) => {
-    for (let i = start; i < end; ++i) if (chars[i] !== '\r' && chars[i] !== '\n') chars[i] = ' ';
-  };
+  const blank = (start, end) => { for (let i = start; i < end; ++i) if (chars[i] !== '\r' && chars[i] !== '\n') chars[i] = ' '; };
   for (let i = 0; i < text.length;) {
-    if (text.startsWith('//', i)) {
-      const end = text.indexOf('\n', i + 2), stop = end < 0 ? text.length : end;
-      blank(i, stop); i = stop; continue;
-    }
-    if (text.startsWith('/*', i)) {
-      const end = text.indexOf('*/', i + 2);
-      assert.notEqual(end, -1, 'unterminated C++ comment');
-      blank(i, end + 2); i = end + 2; continue;
-    }
-    if (text.startsWith('R"', i)) {
-      const open = text.indexOf('(', i + 2);
-      assert(open >= 0 && open - (i + 2) <= 16, 'invalid C++ raw-string delimiter');
-      const close = ')' + text.slice(i + 2, open) + '"';
-      const end = text.indexOf(close, open + 1);
-      assert.notEqual(end, -1, 'unterminated C++ raw string');
-      blank(i, end + close.length); i = end + close.length; continue;
-    }
+    if (text.startsWith('//', i)) { const end = text.indexOf('\n', i + 2), stop = end < 0 ? text.length : end; blank(i, stop); i = stop; continue; }
+    if (text.startsWith('/*', i)) { const end = text.indexOf('*/', i + 2); assert.notEqual(end, -1, 'unterminated C++ comment'); blank(i, end + 2); i = end + 2; continue; }
+    if (text.startsWith('R"', i)) { const open = text.indexOf('(', i + 2); assert(open >= 0 && open - (i + 2) <= 16, 'invalid C++ raw-string delimiter'); const close = ')' + text.slice(i + 2, open) + '"'; const end = text.indexOf(close, open + 1); assert.notEqual(end, -1, 'unterminated C++ raw string'); blank(i, end + close.length); i = end + close.length; continue; }
     if (text[i] === '"' || text[i] === "'") {
       if (text[i] === "'" && /[0-9a-fA-F]/.test(text[i - 1] ?? '') && /[0-9a-fA-F]/.test(text[i + 1] ?? '')) { ++i; continue; }
       const start = i, quote = text[i++]; let closed = false;
-      while (i < text.length) {
-        if (text[i] === '\\') { i += 2; continue; }
-        if (text[i++] === quote) { closed = true; break; }
-      }
+      while (i < text.length) { if (text[i] === '\\') { i += 2; continue; } if (text[i++] === quote) { closed = true; break; } }
       assert(closed, 'unterminated C++ literal'); blank(start, i); continue;
     }
     ++i;
@@ -61,14 +38,10 @@ function extract(sourceKey, relative, name, signature, returnType) {
   assert.equal(matches.length, 1, `${name}: expected one real definition, got ${matches.length}`);
   const start = matches[0].index;
   assert.equal(source.slice(start, start + signature.length), signature, `${name}: exact signature drift`);
-  let open = start + signature.length;
-  while (/\s/.test(masked[open] ?? 'x')) ++open;
+  let open = start + signature.length; while (/\s/.test(masked[open] ?? 'x')) ++open;
   assert.equal(masked[open], '{', `${name}: missing body`);
   let depth = 1, end = open + 1;
-  for (; end < masked.length && depth; ++end) {
-    if (masked[end] === '{') ++depth;
-    if (masked[end] === '}') --depth;
-  }
+  for (; end < masked.length && depth; ++end) { if (masked[end] === '{') ++depth; if (masked[end] === '}') --depth; }
   assert.equal(depth, 0, `${name}: unterminated body`);
   return { name, relative, line: source.slice(0, start).split('\n').length, text: source.slice(start, end), fileSha256: sha256(source) };
 }
@@ -82,9 +55,8 @@ const records = [
   extract('preview', paths.preview, 'pollColdEngine', 'void TextService::pollColdEngine()', 'void'),
 ];
 
-// Bind the end-of-write fence to actual SetText sites in the materialized native
-// methods. This is source placement evidence only; those large methods are not
-// compiled into the focused fixture.
+// Bind actual end-of-write fences to native SetText sites. Large write methods
+// remain source-checked, not compiled into this focused fixture.
 for (const [name, signature] of [
   ['commitText', 'HRESULT TextService::commitText(TfEditCookie ec, ITfContext *context, const std::wstring &text)'],
   ['setComposition', 'HRESULT TextService::setComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text, int cursor)'],
@@ -96,7 +68,8 @@ for (const [name, signature] of [
   for (const site of sites) {
     const guard = guards.filter(candidate => candidate.index < site.index).at(-1);
     assert(guard, `${name}: SetText has no materialized cold-write fence`);
-    assert.equal(method.text.slice(guard.index + guard[0].length, site.index).trim(), '', `${name}: cold-write fence is not immediately before SetText`);
+    const between = method.text.slice(guard.index + guard[0].length, site.index).trim();
+    assert.equal(between, 'hr =', `${name}: expected only the assignment operator between fence and SetText`);
   }
 }
 
