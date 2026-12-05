@@ -4,7 +4,7 @@ const mode = process.argv[2] ?? '--combined';
 if (!['--tests-only', '--fixes-only', '--combined'].includes(mode)) throw new Error('Expected --tests-only, --fixes-only, or --combined');
 if (mode !== '--fixes-only') {
   edit('core/src/lib.rs', s => {
-    s.replace('pub mod autospace;\n', '#[cfg(test)]\n#[path = "ranking_ng_v5_tests.rs"]\nmod ranking_ng_v5_tests;\n\npub mod autospace;\n');
+    s.replace('pub mod autospace;\n', '#[cfg(test)]\n#[path = "ranking_ng_v5_tests.rs"]\nmod ranking_ng_v5_tests;\n#[cfg(test)]\n#[path = "ranking_ng_v5_fuzzy_tests.rs"]\nmod ranking_ng_v5_fuzzy_tests;\n\npub mod autospace;\n');
   });
 }
 if (mode !== '--tests-only') {
@@ -33,8 +33,8 @@ fn consonant_words_first(input: &str, candidates: &mut [Candidate]) {
 }
 
 fn exact_pick_candidate(c: &Candidate) -> bool {`);
-    s.replace('            if !self.config.jianpin_fallback || any_known {', '            if !self.config.jianpin_fallback || (any_known && !consonant_syllable_ambiguity(normalized)) {');
-    s.replace('        self.promote_personal_frequency(&mut result);\n        result.truncate(self.config.max_candidates.max(1));\n        Ok(result)\n    }\n\n    /// 输入正好是一个完整音节', '        consonant_words_first(normalized, &mut result);\n        self.promote_personal_frequency(&mut result);\n        result.truncate(self.config.max_candidates.max(1));\n        Ok(result)\n    }\n\n    /// 输入正好是一个完整音节');
+    s.replace('            if !self.config.jianpin_fallback || any_known {', '            if !self.config.jianpin_fallback || (any_known && (self.config.shuangpin || !consonant_syllable_ambiguity(normalized))) {');
+    s.replace('        self.promote_personal_frequency(&mut result);\n        result.truncate(self.config.max_candidates.max(1));\n        Ok(result)\n    }\n\n    /// 输入正好是一个完整音节', '        if !self.config.shuangpin { consonant_words_first(normalized, &mut result); }\n        self.promote_personal_frequency(&mut result);\n        result.truncate(self.config.max_candidates.max(1));\n        Ok(result)\n    }\n\n    /// 输入正好是一个完整音节');
     s.replace('        if self.config.more_candidates {\n            self.append_more_candidates(raw, display, &normalized, completion, &mut result)?;\n        }\n        Ok(result)', `        if self.config.more_candidates {
             self.append_more_candidates(raw, display, &normalized, completion, &mut result)?;
         }
@@ -42,10 +42,34 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
         self.promote_personal_frequency(&mut result);
         Ok(result)`);
     s.replace('        for personal in self.personal_exact_paths(graph, &lm, at_ms) {', '        for personal in self.personal_exact_paths(graph, &lm, at_ms).into_iter().chain(self.personal_compatible_paths(graph, &lm)) {');
-    s.replace('    fn personal_exact_paths(\n', `    /// Rescue only indexed matches of this graph, never inject the personal map
+    s.replace('    fn personal_exact_paths(\n', `    /// Long-tail BeamWord.pinyin describes the actual graph query. Ask the
+    /// non-fuzzy lexicon whether that same reading really contains the word;
+    /// preserve full/abbreviated/erhua syllables using the existing parser APIs.
+    fn tail_word_is_fuzzy(&self, word: &BeamWord) -> bool {
+        if !self.config.fuzzy { return false; }
+        let query: Option<Vec<SyllableQuery>> = word.pinyin.split_whitespace().map(|part| {
+            let bytes = part.as_bytes();
+            if crate::syllable::is_abbrev_syllable(part) {
+                let letter = if bytes.len() == 2 { crate::syllable::jianpin_digraph(bytes[0], bytes[1])? } else { bytes[0] };
+                Some(SyllableQuery::Jianpin { letter })
+            } else {
+                let keys = crate::lexicon::parse_pinyin_keys(part).ok()?;
+                if keys.len() != 1 { return None; }
+                Some(SyllableQuery::Full { id: keys[0].id, erhua: keys[0].erhua })
+            }
+        }).collect();
+        let Some(query) = query.filter(|q| !q.is_empty()) else { return true; };
+        let mut exact = false;
+        self.lexicon.visit(&query, false, &mut |text, _| { exact |= text == word.text; });
+        !exact
+    }
+
+    /// Rescue only indexed matches of this graph, never inject the personal map
     /// into an unrelated query and never widen the ordinary beam globally.
     fn personal_compatible_paths(&self, graph: &SyllableGraph, lm: &dyn LanguageModel) -> Vec<BeamPath> {
-        let Ok(picks) = self.personal_picks.read() else { return Vec::new(); };
+        // Release the personal lock before lexicon/LM work: learning snapshot
+        // application locks history/pairs before personal and updates lexicon.
+        let picks = match self.personal_picks.read() { Ok(p) => p.clone(), Err(_) => return Vec::new() };
         if picks.is_empty() { return Vec::new(); }
         fn visit(engine: &Engine, graph: &SyllableGraph, lm: &dyn LanguageModel,
             picks: &personal_picks::Picks, pos: usize, edges: &mut Vec<Edge>,
@@ -59,8 +83,9 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
                     let completion: usize = edges.iter().map(|e| e.completion as usize).sum();
                     let abbrev = edges.iter().filter(|e| e.is_jianpin()).count();
                     if completion > 0 || abbrev > 0 {
-                        // visit uses the lexicon's syllable/initial index without
-                        // copying broad unpicked matches; lookup only if needed.
+                        // This is an indexed match scan, not a 4096-entry cap:
+                        // broad initials may visit many matches. No dictionary
+                        // global scan; copy entries only for a matching pick.
                         let mut has_pick = false;
                         engine.lexicon.visit(query, false, &mut |word, _| { has_pick |= picks.get(word).copied().unwrap_or(0) > 0; });
                         if has_pick {
@@ -94,11 +119,12 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
 
     fn personal_exact_paths(
 `);
-    // Long-tail paths keep their genuine coverage / completion / abbreviation.
+    // Long-tail paths keep their genuine source coverage and reading metadata.
     s.replace('            features: Feature {\n                typo_count: word.typos as f32,\n                typo: if word.typos > 0 { 1.0 } else { 0.0 },\n                ..Feature::default()\n            },\n            consumed: word.end,', `            features: Feature {
                 coverage_score: word.end.min(total) as f32 / total.max(1) as f32,
                 full_jianpin: if word.jianpin { 1.0 } else { 0.0 },
                 prefix_completion: (word.completion as f32).min(3.0),
+                fuzzy: self.tail_word_is_fuzzy(&word),
                 typo_count: word.typos as f32,
                 typo: if word.typos > 0 { 1.0 } else { 0.0 },
                 ..Feature::default()
