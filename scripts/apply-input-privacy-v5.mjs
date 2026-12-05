@@ -2,6 +2,8 @@
 // --tests-only installs regressions that use ONLY the old public API: compile failures
 // are never red evidence. Then --fixes-only adds production edits plus new-API tests.
 import { edit } from './preview-edit.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 if (args.some(a => !['--tests-only', '--fixes-only'].includes(a)) || args.length > 1) {
@@ -68,11 +70,11 @@ pub unsafe extern "C" fn wowtype_session_set_input_hints(session: *mut WowtypeSe
   });
   edit('core/include/wowtype_core.h', s => {
     s.replace('const WowtypeFrame *wowtype_session_key(WowtypeSession *session, const WowtypeKey *key);', `const WowtypeFrame *wowtype_session_key(WowtypeSession *session, const WowtypeKey *key);
-/* Refresh field policy before a non-key action/timer, without processing a key or
- * consuming a frame. Returns effective hints: NO_LEARN/NO_TRANSLATE remain set
- * until all current pinyin/translation/pending text/tool input has ended. A new
- * input after that boundary may restore normal policy. NULL fails closed.
- * This additive entry point is shipped with the matching statically linked core. */
+/* ABI 1.23: Refresh field policy before a non-key action/timer, without processing
+ * a key or consuming a frame. Returns effective hints: NO_LEARN/NO_TRANSLATE
+ * remain set until all current pinyin/translation/pending text/tool input has
+ * ended. A new input after that boundary may restore normal policy. NULL fails
+ * closed. The Windows shell ships with the matching statically linked core. */
 uint32_t wowtype_session_set_input_hints(WowtypeSession *session, uint32_t hints);`);
   });
   edit('windows/src/common/composer.h', s => {
@@ -443,5 +445,86 @@ fn password_fields_learn_nothing() {`);
         wowtype_translate_free(translator);
     }
     check(wowtype_abi_version()`);
+  });
+}
+
+if (!testsOnly) {
+  // Add one function without changing old layouts/signatures: ABI 1.22 -> 1.23.
+  // Keep exact export-set equality and the old learning requirements in the PE gate.
+  edit('core/include/wowtype_core.h', s => {
+    s.replace('#define WOWTYPE_ABI_VERSION_MINOR 22', '#define WOWTYPE_ABI_VERSION_MINOR 23');
+  });
+  edit('core/src/ffi.rs', s => {
+    s.replace('pub const ABI_VERSION_MINOR: c_int = 22;', 'pub const ABI_VERSION_MINOR: c_int = 23;');
+    s.replace('        assert_eq!(wowtype_abi_version(), 1022);', '        assert_eq!(wowtype_abi_version(), 1023);');
+  });
+  edit('windows/verify_pe.py', s => {
+    s.replace('        if len(required) != 154 or not learning <= required or set(exports) != required:', `        privacy = {"wowtype_session_set_input_hints"}
+        if len(required) != 155 or not (learning | privacy) <= required or set(exports) != required:`);
+    s.replace('            raise ValueError(f"ABI 1.22 core export contract is incomplete: missing={missing}; extra={extra}")', '            raise ValueError(f"ABI 1.23 core export contract is incomplete: declarations={len(required)} expected=155; missing={missing}; extra={extra}")');
+  });
+  edit('docs/ABI.md', s => {
+    s.replace('## 所有权和生命周期', `### 1.23：会话隐私策略更新
+
+新增 \`uint32_t wowtype_session_set_input_hints(WowtypeSession *session, uint32_t hints)\`。
+这是 additive 接口；主版本、旧函数签名和所有已有结构体布局不变。头文件与库的次版本均为 23，
+\`wowtype_abi_version()\` 返回 1023，完整 core 导出契约由 154 项增至 155 项。
+
+- 外壳在鼠标选词、模式切换、外部文本提交、定时器等非按键动作之前更新输入框提示；函数不合成按键、
+  不切换模式、不运行 Shift 定时器，也不发布或消费 frame，返回本次实际生效的 hints。
+- 当前拼音、已选词、翻译原文、待提交文本或工具面板仍未完成时，\`NO_LEARN\` / \`NO_TRANSLATE\`
+  只会增加，不会因下一次 scope 读取恢复而解除。结束或放弃全部待处理文本以后，下次策略更新才可恢复。
+- NULL 会话返回传入 hints 并附加这两个禁止标志（fail closed）。调用仍遵守单会话单线程约定。
+- 仅更新策略不丢弃原文或运行网络请求；Windows Composer 在翻译权限失效的定时回调中清除自己的
+  pending translation、重画本地拼音，再正常运行独立 Shift 定时器。未知 scope 不因此被认定为普通输入框。
+- 新外壳必须搭配支持 1.23 的核心；本 Windows 包将外壳与同一版本静态核心一起构建。旧客户端可继续使用
+  新核心的既有接口。C ABI smoke 与 PE gate 继续验证完整导出集合、旧学习入口及这个新增入口。
+
+## 所有权和生命周期`);
+  });
+
+  // This existing C fixture may lack its final newline. Normalize that one byte
+  // only after the same staged-source check; all content edits remain exact.
+  const smoke = 'tools/abi_smoke.c';
+  const source = readFileSync(smoke);
+  if (!source.equals(execFileSync('git', ['show', ':' + smoke]))) throw new Error('Staged source mismatch: ' + smoke);
+  const text = source.toString('utf8');
+  if (text.includes('\r')) throw new Error('Unexpected line endings: ' + smoke);
+  if (!text.endsWith('\n')) {
+    writeFileSync(smoke, text + '\n', 'utf8');
+    execFileSync('git', ['add', '--', smoke]);
+  }
+  edit(smoke, s => {
+    s.replace('    /* 输入会话带引擎（ABI 1.4）：候选列表和分音节 */', `    /* ABI 1.23: call the real exported setter through the public C header. */
+    {
+        const uint32_t private_hints = WOWTYPE_KEY_HINT_NO_LEARN | WOWTYPE_KEY_HINT_NO_TRANSLATE;
+        check(wowtype_abi_version() == WOWTYPE_ABI_VERSION_MAJOR * 1000 + WOWTYPE_ABI_VERSION_MINOR &&
+                  WOWTYPE_ABI_VERSION_MAJOR == 1 && WOWTYPE_ABI_VERSION_MINOR == 23,
+              "ABI 1.23: runtime and header versions match exactly");
+        check(wowtype_session_set_input_hints(NULL, 0) == private_hints,
+              "ABI 1.23: null privacy update fails closed");
+        WowtypeSession *s = wowtype_session_new(NULL, NULL);
+        check(s != NULL, "ABI 1.23: privacy session created");
+        WowtypeKey key;
+        memset(&key, 0, sizeof key);
+        key.size = sizeof key;
+        key.keysym = 'n';
+        key.hints = wowtype_session_set_input_hints(s, private_hints);
+        const WowtypeFrame *f = wowtype_session_key(s, &key);
+        check(wowtype_session_set_input_hints(s, 0) == private_hints,
+              "ABI 1.23: active composition retains private policy");
+        check(f && f->preedit && strcmp(f->preedit, "n") == 0 && !f->commit,
+              "ABI 1.23: policy update does not publish or consume a frame");
+        key.keysym = ' ';
+        key.hints = 0;
+        f = wowtype_session_key(s, &key);
+        check(f && f->commit && strcmp(f->commit, "n") == 0 && !f->learned,
+              "ABI 1.23: local private cold composition can commit");
+        check(wowtype_session_set_input_hints(s, 0) == 0,
+              "ABI 1.23: completed input releases policy for fresh input");
+        wowtype_session_free(s);
+    }
+
+    /* 输入会话带引擎（ABI 1.4）：候选列表和分音节 */`);
   });
 }
