@@ -1,13 +1,13 @@
-// Scope-only v5 production correction. Run after the complete v4 materialization
-// and BEFORE the v5 privacy/startup scripts. Do NOT combine with the v4 diagnostic
-// script: that script intentionally measures the old GetProperty failure.
+// Scope-only v5 production correction. Run after complete v4 materialization and
+// the v5 startup script (which adds TsfStatus::InputScope), BEFORE v5 privacy/tests.
+// Do NOT combine with the v4 diagnostic script: it measures the old GetProperty.
 // This does not change startup routing, Composer mode, privacy latching, or TSF
 // disabled/read-only policy. Unknown remains unknown for every privacy consumer.
 import { edit } from './preview-edit.mjs';
 
 edit('windows/src/tsf/text_service.h', (s) => {
   s.replace('    static void readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found);',
-    '    void readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found);');
+    '    void readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found);\n    HRESULT lastScopeResult_ = E_UNEXPECTED;\n    unsigned lastScopeFlags_ = ~0u;');
 });
 
 edit('windows/src/tsf/text_service.cpp', (s) => {
@@ -55,6 +55,21 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
         VariantClear(&value);
     }
 }`, `void TextService::readInputScope(TfEditCookie ec, ITfContext *context, ITfRange *range, Surroundings &found) {
+    unsigned stage = 1, valueType = VT_EMPTY;
+    HRESULT observed = E_ABORT;
+    const auto report = [&] {
+        const unsigned flags = (stage << 16) | (valueType << 4) |
+            (found.scopeKnown ? 1u : 0u) | (found.password ? 2u : 0u);
+        if (observed != lastScopeResult_ || flags != lastScopeFlags_) {
+            lastScopeResult_ = observed;
+            lastScopeFlags_ = flags;
+            tsfStatus(TsfStatus::InputScope, observed, flags);
+        }
+    };
+    struct ScopeReport {
+        const decltype(report) &emit;
+        ~ScopeReport() { emit(); }
+    } reportOnExit{report};
     const FocusReadIdentity identity{activationEpoch_, focusGeneration_, focusSession_};
     const ComPtr<ITfContext> input(context);
     const ComPtr<ITfRange> target(range);
@@ -64,23 +79,32 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
     // InputScope belongs to the application. GetProperty accesses a different,
     // text-service-owned property channel and fails on real Windows contexts.
     ComPtr<ITfReadOnlyProperty> property;
+    stage = 2;
     const HRESULT propertyResult = input->GetAppProperty(kGuidPropInputScope, &property);
+    observed = propertyResult;
     if (propertyResult != S_OK || !property || !current()) return;
 
     VARIANT value;
     VariantInit(&value);
+    stage = 3;
     const HRESULT valueResult = property->GetValue(ec, target.Get(), &value);
+    observed = valueResult;
+    valueType = value.vt;
     bool known = false, password = false, noAutoSpace = false;
     // S_FALSE/VT_EMPTY can also mean a range spans different property values.
     // Missing/failed/empty metadata is UNKNOWN, never evidence of non-sensitive
     // input. Startup routing must not depend on this optional metadata.
     if (valueResult == S_OK && value.vt == VT_UNKNOWN && value.punkVal && current()) {
         ComPtr<ITfInputScope> scope;
+        stage = 4;
         const HRESULT interfaceResult = value.punkVal->QueryInterface(IID_PPV_ARGS(&scope));
+        observed = interfaceResult;
         if (interfaceResult == S_OK && scope && current()) {
             InputScope *scopes = nullptr;
             UINT count = 0;
+            stage = 5;
             const HRESULT scopesResult = scope->GetInputScopes(&scopes, &count);
+            observed = scopesResult;
             if (scopesResult == S_OK && scopes && count != 0 && current()) {
                 known = true;
                 for (UINT i = 0; i < count; ++i) {
@@ -114,7 +138,11 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
     // Even VariantClear/Release can reenter TSF. Publish only after cleanup and
     // after confirming the input identity is still the one we started reading.
     VariantClear(&value);
-    if (!current()) return;
+    if (!current()) {
+        stage = 6;
+        observed = E_ABORT;
+        return;
+    }
     found.scopeKnown = known;
     found.password = password;
     found.noAutoSpace = noAutoSpace;
@@ -247,3 +275,8 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
     }
 }`);
 });
+
+// InputScope event=14 flags: high16=terminal stage, bits4..15=VARIANT type,
+// bit0=known, bit1=password. Stage1=initial identity,2=GetAppProperty,
+// 3=GetValue,4=ITfInputScope QI,5=GetInputScopes,6=stale after cleanup.
+// HRESULT belongs to that stage; reports are numeric and state-change-only.
