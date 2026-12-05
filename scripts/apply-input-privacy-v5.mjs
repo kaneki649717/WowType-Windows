@@ -166,11 +166,14 @@ uint32_t Composer::updateInputHints() {
     const WowtypeFrame *frame = wowtype_session_tick(session_, now());`, `uint32_t Composer::pollTranslation() {
     // Scope may change without a key. Cancel only translation, NOT the whole
     // session: its independent single-Shift/double-tap deadline must still run.
-    if (updateInputHints() & WOWTYPE_KEY_HINT_NO_TRANSLATE) {
+    const bool blocked = (updateInputHints() & WOWTYPE_KEY_HINT_NO_TRANSLATE) != 0;
+    const bool refreshLocal = blocked && (!translateSource().empty() || !translateDrawn_.empty());
+    if (blocked) {
         wowtype_session_translate_clear(session_);
         translateDrawn_.clear();
     }
     const WowtypeFrame *frame = wowtype_session_tick(session_, now());`);
+    s.replace('    } else if (frame->translating && translateSignature(frame) != translateDrawn_) {', '    } else if (refreshLocal || (frame->translating && translateSignature(frame) != translateDrawn_)) {');
   });
   edit('windows/src/tsf/text_service.cpp', s => {
     s.replace('        host.recordKey(hardwareKeyCode(static_cast<uint32_t>(lParam)), !around_.scopeKnown || around_.password);', '        host.recordKey(hardwareKeyCode(static_cast<uint32_t>(lParam)),\n                       (composer_->updateInputHints() & WOWTYPE_KEY_HINT_NO_LEARN) != 0);');
@@ -339,6 +342,22 @@ fn password_fields_learn_nothing() {`);
         type(c, "nihao ");
         check(learned == 1 && stats == 1, "v5 privacy: new ordinary composition recovers learning and stats");
 
+        FakeClient cold;
+        cold.fieldHints = privateHints;
+        cold.translationAllowed = false;
+        Composer coldComposer(nullptr, &cold);
+        int coldStats = 0;
+        coldComposer.onCommitStats = [&](const std::string &, const std::string &, const std::string &, int) { ++coldStats; };
+        type(coldComposer, "nihao ");
+        check(cold.committed == "nihao" && !coldComposer.isComposing() && coldStats == 0,
+              "v5 privacy: unknown scope can commit cold local input without statistics");
+        cold.fieldHints = 0;
+        cold.translationAllowed = true;
+        coldComposer.setEngine(engine);
+        type(coldComposer, "nihao ");
+        check(cold.committed == "nihao你好" && coldStats == 1,
+              "v5 privacy: cold unknown commit does not poison later known input");
+
         // Scope can become private without another key, including mouse selection.
         FakeClient clicked;
         Composer click(engine, &clicked);
@@ -385,14 +404,31 @@ fn password_fields_learn_nothing() {`);
         timer.clock = [&] { return at; };
         timer.switchMode(Composer::Mode::Translate);
         type(timer, "nihao ");
-        check(timer.translateSource() == "你好", "v5 privacy: timer fixture has pending translation");
+        check(timer.translateSource() == "你好" && timed.page && timed.page->translate,
+              "v5 privacy: timer fixture has pending translation and its real candidate UI");
         timed.fieldHints = privateHints;
         timed.translationAllowed = false;
         at = 1100;
         timer.pollTranslation();
-        check(timer.translateSource().empty() && timed.committed.empty() &&
+        check(timer.translateSource().empty() && timed.committed.empty() && !timed.page && timed.marked.empty() &&
                   wowtype_translate_poll(translator) == WOWTYPE_TRANSLATE_IDLE,
-              "v5 privacy: timer cancels a newly forbidden pending translation before its deadline");
+              "v5 privacy: timer cancels forbidden translation and removes its stale UI before its deadline");
+
+        // Still composing after a translation source: policy cancellation must
+        // redraw the actual local preedit/candidates rather than erase the pinyin.
+        timer.cancel();
+        timed.fieldHints = 0;
+        timed.translationAllowed = true;
+        type(timer, "nihao ni");
+        check(timer.translateSource() == "你好" && timer.input() == "ni" && timed.page && timed.page->translate,
+              "v5 privacy: mixed source/pinyin fixture is drawn in translation UI");
+        timed.fieldHints = privateHints;
+        timed.translationAllowed = false;
+        at = 1200;
+        timer.pollTranslation();
+        check(timer.translateSource().empty() && timer.input() == "ni" && timed.marked == "ni" &&
+                  timed.page && !timed.page->translate && !timed.texts().empty() && timed.committed.empty(),
+              "v5 privacy: canceled translation redraws local pinyin without committing or dropping it");
         timer.cancel();
         timer.switchMode(Composer::Mode::Chinese);
         timer.shiftChanged(true, false, 2000, false);
