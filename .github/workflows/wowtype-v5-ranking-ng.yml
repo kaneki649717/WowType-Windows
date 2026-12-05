@@ -1,0 +1,71 @@
+name: WowType v5 ranking ng red green
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - scripts/apply-ranking-ng-v5.mjs
+      - core/src/ranking_ng_v5_tests.rs
+      - .github/workflows/wowtype-v5-ranking-ng.yml
+permissions:
+  contents: read
+jobs:
+  ranking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Materialize exact final source order
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs
+          node scripts/apply-cold-composer-v5.mjs
+          node scripts/apply-cold-host-v5.mjs
+          node scripts/apply-install-cache-v5.mjs
+          node scripts/apply-ranking-ng-v5.mjs --tests-only
+          git diff --cached --check
+          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs
+      - name: Compile real Rust tests before behavioral red
+        run: cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ --no-run
+      - name: Prove behavior red and independent Composer C ABI red
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          set +e
+          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture 2>&1 | tee build/rust-before.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" = 101
+          grep -q 'test result: FAILED' build/rust-before.log
+          cargo build --locked -p wowtype-core --no-default-features
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-before
+          set +e
+          build/personal-rank-before 2>&1 | tee build/cabi-before.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" = 1
+          grep -q '^FAIL ONE_PICK_BEIF_FIRST$' build/cabi-before.log
+      - name: Apply ranking fixes only
+        run: node scripts/apply-ranking-ng-v5.mjs --fixes-only
+      - name: Prove same Rust and C ABI tests green
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --cached --check
+          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs
+          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture
+          cargo build --locked -p wowtype-core --no-default-features
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-after
+          build/personal-rank-after
+          cargo test --locked -p wowtype-core --no-default-features
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ranking-ng-evidence
+          path: build/*before.log
