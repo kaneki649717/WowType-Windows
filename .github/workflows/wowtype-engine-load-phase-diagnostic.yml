@@ -39,9 +39,8 @@ jobs:
             $hash = $Matches[1]
             if ((Get-FileHash -LiteralPath (Join-Path $root $Matches[2]) -Algorithm SHA256).Hash -ine $hash) { throw 'Packaged file differs' }
           }
-          Get-ChildItem -LiteralPath $root -Filter '*.dll' | Select-Object Name,Length
+          Get-ChildItem -LiteralPath $root -Filter '*.dll' | Select-Object Name,Length | Format-Table | Out-String | Write-Output
           if ((Get-FileHash (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash -ine '22f1419e26ac221bec8affde1355f195efbe02ae5edc8ec9e5daba13a35b0757') { throw 'Not the exact previously tested TIP payload' }
-          Get-FileHash (Join-Path $root 'wowtype_core.dll') -Algorithm SHA256
       - name: Compile public ABI timing probe only
         shell: cmd
         run: |

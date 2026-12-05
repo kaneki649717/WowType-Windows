@@ -25,9 +25,20 @@ int wmain(int argc, wchar_t **argv) {
     const std::filesystem::path root(argv[1]), isolated(argv[2]);
     std::filesystem::create_directories(isolated);
     SetEnvironmentVariableW(L"LOCALAPPDATA", isolated.c_str()); // This dedicated child only.
-    const auto dll = root / L"wowtype_core.dll";
-    const HMODULE module = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!module) { std::printf("SETUP_FAILURE core-module win32=%lu\n", GetLastError()); return 2; }
+    // Probe documented exports in at most these three verified packaged modules.
+    // Never resolve private addresses or search a host/system module directory.
+    HMODULE module = nullptr;
+    for (const wchar_t *name : {L"wowtype.dll", L"wowtype_core.dll", L"libwowtype_core.dll"}) {
+        const auto dll = root / name;
+        if (!std::filesystem::is_regular_file(dll)) continue;
+        HMODULE candidate = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (candidate && GetProcAddress(candidate, "wowtype_engine_new")) {
+            module = candidate;
+            std::printf("LOAD_MODULE basename=%s public-exports-only=1\n", utf8(name).c_str());
+            break;
+        }
+    }
+    if (!module) { std::puts("SETUP_FAILURE no-packaged-public-engine-ABI"); return 2; }
     const auto create = api<decltype(&wowtype_engine_new)>(module, "wowtype_engine_new");
     const auto destroy = api<decltype(&wowtype_engine_free)>(module, "wowtype_engine_free");
     const auto english = api<decltype(&wowtype_engine_load_english)>(module, "wowtype_engine_load_english");
@@ -49,7 +60,6 @@ int wmain(int argc, wchar_t **argv) {
         at = GetTickCount64();
         const int englishResult = english(engine, utf8(en.wstring()).c_str());
         phase(round, "english", at, englishResult >= 0);
-        // No synthetic domain model: absence mirrors the isolated acceptance config.
         std::printf("LOAD_PHASE round=%u phase=domain skipped=1 absent-in-isolated-data=1\n", round);
         at = GetTickCount64();
         const int neuralResult = nnlm(engine, utf8(neural.wstring()).c_str());
@@ -67,6 +77,5 @@ int wmain(int argc, wchar_t **argv) {
         if (englishResult < 0 || neuralResult < 0 || learningResult != 0) return 3;
     }
     std::puts("LOAD_TIMING_COMPLETE diagnostic-only=1 runtime-acceptance=NOT_RUN parent-TIP=NOT_ACTIVATED");
-    // Do not explicitly unload a runtime that may own worker threads.
-    return 0;
+    return 0; // Do not explicitly unload a runtime that may own worker threads.
 }
