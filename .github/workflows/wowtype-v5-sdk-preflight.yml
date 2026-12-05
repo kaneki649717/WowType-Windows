@@ -1,0 +1,52 @@
+name: WowType v5 SDK preflight (not a release)
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-v5-sdk-preflight.yml
+      - scripts/prepare-startup-scope-v5.sh
+      - scripts/apply-startup-routing-v5.mjs
+      - scripts/apply-input-scope-v5.mjs
+      - scripts/apply-startup-tests-v5.mjs
+      - scripts/test-input-scope-v5.mjs
+      - windows/tests/input_scope_com_test.cpp
+      - windows/tests/tsf_search_ui_probe.cpp
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-v5-sdk-preflight
+  cancel-in-progress: true
+
+jobs:
+  sdk-tests:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Keep source LF on disposable runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize startup and scope fixes
+        shell: bash
+        run: bash scripts/prepare-startup-scope-v5.sh
+      - name: Compile and run actual bootstrap implementation
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/keyboard_startup_com_test.cpp /Fe:startup-com.exe /link oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          startup-com.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 windows/tests/keyboard_startup_test.cpp /Fe:startup-state.exe
+          if errorlevel 1 exit /b 1
+          startup-state.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_search_ui_probe.cpp /Fe:search-ui-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib dwmapi.lib
+          if errorlevel 1 exit /b 1
