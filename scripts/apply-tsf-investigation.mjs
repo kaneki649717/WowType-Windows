@@ -18,7 +18,7 @@ edit('windows/src/tsf/text_service.h', (s) => {
         HRESULT detail = E_UNEXPECTED;
         unsigned flags = ~0u;
     };
-    InvestigationState investigationState_[3]{};
+    InvestigationState investigationState_[4]{};
     uint64_t investigationEpoch_ = ~uint64_t{0};
     unsigned investigationCount_ = 0;`);
 });
@@ -26,9 +26,10 @@ edit('windows/src/tsf/text_service.h', (s) => {
 edit('windows/src/tsf/text_service_startup.inc', (s) => {
   s.replace('void TextService::recordKeyGate(unsigned gate) {', `// Numeric-only, state-change-only diagnostics: at most 64 records per service
 // activation, independent of tsfStatus's budget. area 0=startup, 1=surroundings,
-// 2=input scope. No key codes, input text, titles, paths, or settings are logged.
+// 2=input scope, 3=scope operation failures. No key codes, input text, titles,
+// paths, or settings are logged.
 void TextService::recordInvestigation(unsigned area, unsigned stage, HRESULT result, HRESULT detail, unsigned flags) {
-    if (area >= 3) return;
+    if (area >= 4) return;
     if (investigationEpoch_ != activationEpoch_) {
         investigationEpoch_ = activationEpoch_;
         investigationCount_ = 0;
@@ -138,10 +139,10 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
         const unsigned flags = (found.scopeKnown ? 1u : 0u) | (found.password ? 2u : 0u) |
             (diagnosticObject ? 4u : 0u) | (diagnosticType << 16);
         recordInvestigation(2, diagnosticStage, diagnosticProperty, diagnosticValue, flags);
-        // An extra terminal record is only needed to distinguish QI/GetInputScopes
-        // failures from the already recorded property and value HRESULTs.
+        // Separate stream: repeated operation failures must not alternate with
+        // the property record and consume the state-change-only log budget.
         if (diagnosticStage >= 3 && diagnosticOperation != S_OK)
-            recordInvestigation(2, diagnosticStage + 10, diagnosticOperation, diagnosticValue, flags);
+            recordInvestigation(3, diagnosticStage + 10, diagnosticOperation, diagnosticValue, flags);
     };
     struct DiagnosticReport {
         const decltype(diagnosticReport) &report;
@@ -256,6 +257,6 @@ edit('windows/src/tsf/text_service.cpp', (s) => {
 // around.scopeKnown,around.password,published,context,active,threadFocus,
 // generation snapshot still matches. The two HRESULTs are intentionally separate.
 // probe=2 stage:1=GetProperty,2=GetValue,3=scope QI,4=GetInputScopes;
-// hr=GetProperty,detail=GetValue; failure-only stage13/14 hr=QI/scopes result.
-// flags:1=known,2=password,4=property nonnull, high16=VARIANT vt.
+// hr=GetProperty,detail=GetValue. probe=3 failure-only stage13/14 hr=QI/scopes result.
+// Scope flags:1=known,2=password,4=property nonnull, high16=VARIANT vt.
 // Instrumentation itself may perturb timing; green runs are NOT a product fix.
