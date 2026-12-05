@@ -1,0 +1,66 @@
+name: WowType exact core loader phase timing - no TSF
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-engine-load-phase-diagnostic.yml
+      - windows/tests/engine_load_phase_probe.cpp
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: wowtype-engine-load-phase-diagnostic
+  cancel-in-progress: true
+jobs:
+  timing:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47504288781
+          artifact-ids: 15926248981
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/phase-payload
+          merge-multiple: true
+      - name: Verify exact existing packaged modules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'phase-payload'
+          foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed checksum manifest' }
+            $hash = $Matches[1]
+            if ((Get-FileHash -LiteralPath (Join-Path $root $Matches[2]) -Algorithm SHA256).Hash -ine $hash) { throw 'Packaged file differs' }
+          }
+          Get-ChildItem -LiteralPath $root -Filter '*.dll' | Select-Object Name,Length
+          if ((Get-FileHash (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash -ine '22f1419e26ac221bec8affde1355f195efbe02ae5edc8ec9e5daba13a35b0757') { throw 'Not the exact previously tested TIP payload' }
+          Get-FileHash (Join-Path $root 'wowtype_core.dll') -Algorithm SHA256
+      - name: Compile public ABI timing probe only
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /Icore/include windows/tests/engine_load_phase_probe.cpp /Fe:engine-load-phase-probe.exe
+          if errorlevel 1 exit /b 1
+      - name: Time cold and cached construction in a dedicated process
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & .\engine-load-phase-probe.exe "$env:RUNNER_TEMP\phase-payload" "$env:RUNNER_TEMP\phase-isolated" 2>&1 | Tee-Object "$env:RUNNER_TEMP\engine-load-phases.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Phase timing failed or setup unavailable; no startup conclusion' }
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: exact-core-loader-phase-evidence
+          path: ${{ runner.temp }}/engine-load-phases.txt
+          if-no-files-found: warn
+          retention-days: 3
