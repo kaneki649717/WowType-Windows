@@ -1,0 +1,127 @@
+name: WowType NSIS inner PowerShell trace - diagnostic only
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-nsis-inner-trace.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-traced-launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 435e480149f0c7b3a1a67de1fca7fb74c267cf5b
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47515498902
+          name: internal-final-v5-installer-and-archive
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/trace-input
+      - name: Add observation only, preserving original launch command and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/trace-input"
+          sha256sum --check --strict FINAL-BINARY-SHA256SUMS
+          unzip -q WowType-0.7.14-windows-x64.zip -d "$RUNNER_TEMP/trace-payload"
+          cd "$GITHUB_WORKSPACE"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y nsis=3.09-4ubuntu1
+          python3 - <<'PY'
+          import hashlib, os, pathlib, subprocess
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'trace-payload/WowType-0.7.14-windows-x64'
+          with (root / 'SHA256SUMS').open() as manifest:
+              for line in manifest:
+                  digest, name = line.rstrip('\n').split('  ', 1)
+                  assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
+          for name, label in [('install.ps1', 'inner'), ('install_and_verify.ps1', 'wrapper')]:
+              path = root / name
+              text = path.read_text(encoding='utf-8-sig')
+              anchor = "$ErrorActionPreference = 'Stop'\n"
+              assert text.count(anchor) == 1
+              trace = "try { Start-Transcript -LiteralPath (Join-Path $env:RUNNER_TEMP 'nsis-" + label + "-transcript.txt') -Force | Out-Null } catch { }\n"
+              path.write_text(text.replace(anchor, anchor + trace, 1), encoding='utf-8-sig')
+          rows = (root / 'SHA256SUMS').read_text().splitlines()
+          output = []
+          for line in rows:
+              digest, name = line.split('  ', 1)
+              if name in ('install.ps1', 'install_and_verify.ps1'):
+                  digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+              output.append(digest + '  ' + name)
+          (root / 'SHA256SUMS').write_text('\n'.join(output) + '\n')
+          original = pathlib.Path('windows/installer/wowtype.nsi').read_text(encoding='utf-8-sig')
+          anchor = '  Pop $0\n  ${If} $0 != 0\n'
+          assert original.count(anchor) == 1
+          observed = original.replace(anchor, r'''  Pop $0
+            ReadEnvStr $9 "RUNNER_TEMP"
+            FileOpen $8 "$9\nsis-launch-trace.txt" w
+            FileWrite $8 "NSIS_PLUGIN_RESULT=$0$\r$\n"
+            FileWrite $8 "SYSDIR=$SYSDIR$\r$\nPLUGINSDIR=$PLUGINSDIR$\r$\n"
+            IfFileExists "$PLUGINSDIR\payload\install_and_verify.ps1" trace_wrapper_present trace_wrapper_missing
+            trace_wrapper_present:
+            FileWrite $8 "WRAPPER_FILE_PRESENT=1$\r$\n"
+            Goto trace_files_finished
+            trace_wrapper_missing:
+            FileWrite $8 "WRAPPER_FILE_PRESENT=0$\r$\n"
+            trace_files_finished:
+            FileClose $8
+            ${If} $0 != 0
+          ''', 1)
+          nsi = pathlib.Path('windows/installer/wowtype-inner-trace.nsi')
+          nsi.write_text(observed, encoding='utf-8-sig')
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'trace-setup'
+          out.mkdir()
+          subprocess.run(['makensis', '-V3', '-DAppVersion=0.7.14', '-DSourceDir=' + str(root), '-DOutputDir=' + str(out), str(nsi)], check=True)
+          print('DIAGNOSTIC_ONLY transcript observation in two owned scripts; original NSIS PowerShell invocation unchanged; no product acceptance.')
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: inner-trace-setup-not-deliverable
+          path: ${{ runner.temp }}/trace-setup/
+          if-no-files-found: error
+          retention-days: 1
+  observe-inner-failure:
+    needs: build-traced-launcher
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: inner-trace-setup-not-deliverable
+          path: ${{ runner.temp }}/trace-setup
+      - name: Execute observed original launch without a fallback install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "$env:ProgramFiles\WowType") { throw 'Expected fresh runner' }
+          $data = Join-Path $env:RUNNER_TEMP 'inner-trace-data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          $process = Start-Process "$env:RUNNER_TEMP\trace-setup\WowType-0.7.14-windows-x64-setup.exe" -ArgumentList '/S' -PassThru
+          if (-not $process.WaitForExit(180000)) { throw 'Trace setup timed out; no bypass or fallback' }
+          $process.WaitForExit()
+          "TRACE_SETUP_EXIT=$($process.ExitCode) DIAGNOSTIC_ONLY=1" | Tee-Object "$env:RUNNER_TEMP\nsis-inner-result.txt"
+          foreach ($name in @('nsis-launch-trace.txt', 'nsis-wrapper-transcript.txt', 'nsis-inner-transcript.txt')) {
+            $path = Join-Path $env:RUNNER_TEMP $name
+            if (Test-Path $path) { "--- $name ---"; Get-Content -LiteralPath $path -Encoding utf8 } else { "NOT_OBSERVED=$name" }
+          }
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: nsis-inner-failure-observation-not-acceptance
+          path: |
+            ${{ runner.temp }}/nsis-launch-trace.txt
+            ${{ runner.temp }}/nsis-wrapper-transcript.txt
+            ${{ runner.temp }}/nsis-inner-transcript.txt
+            ${{ runner.temp }}/nsis-inner-result.txt
+          if-no-files-found: warn
+          retention-days: 3
