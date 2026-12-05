@@ -1,0 +1,107 @@
+name: WowType v5 candidate retry SDK red-green (not release)
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-candidate-retry-v5.yml
+      - scripts/apply-candidate-retry-v5.mjs
+      - scripts/test-candidate-retry-v5.mjs
+      - windows/tests/candidate_retry_com_test.cpp
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-v5-candidate-retry-sdk
+  cancel-in-progress: true
+
+jobs:
+  sdk-red-green:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Keep exact LF source on disposable runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize final v5 without candidate retry fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/apply-candidate-retry-v5.mjs
+          node --check scripts/test-candidate-retry-v5.mjs
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs --tests-only
+          git diff --cached --check
+          node scripts/test-candidate-retry-v5.mjs | tee candidate-red-source.json.txt
+          cp build/candidate-retry-generated.inc build/candidate-red-generated.inc
+          git diff --cached --binary | sha256sum | tee candidate-red-materialized.sha256
+      - name: Compile original production behavior against new assertions
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 windows/tests/tsf_contract_test.cpp /Fe:build/gate-red.exe /Fo:build/gate-red.obj
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DUNICODE /D_UNICODE /Icore/include windows/tests/candidate_retry_com_test.cpp /Fe:build/candidate-red.exe /Fo:build/candidate-red.obj /link ole32.lib oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+      - name: Require real red assertions from both compiled tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & .\build\gate-red.exe 2>&1 | Tee-Object candidate-gate-red.txt
+          $gate = $LASTEXITCODE
+          & .\build\candidate-red.exe 2>&1 | Tee-Object candidate-sdk-red.txt
+          $sdk = $LASTEXITCODE
+          if ($gate -ne 1 -or $sdk -ne 1) { throw "Expected assertion failure exit1 from both old implementations; gate=$gate sdk=$sdk" }
+          if (-not (Select-String -Path candidate-gate-red.txt -Pattern '^FAIL idle layout cycle restores one retry budget')) { throw 'Missing exact Gate red witness' }
+          if (-not (Select-String -Path candidate-sdk-red.txt -Pattern '^FAIL unchanged snapshot retries failed first Update')) { throw 'Missing exact UpdateUIElement red witness' }
+          if (Select-String -Path candidate-sdk-red.txt -Pattern 'unexpected exception|unexpected nonstandard exception') { throw 'An exception is not an accepted red witness' }
+          "OLD_BEHAVIOR_RED gate=$gate sdk=$sdk compile-errors=NOT_ACCEPTED SearchHost=NOT_TESTED" | Tee-Object candidate-red-result.txt
+      - name: Apply only the bounded candidate retry corrections
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/apply-candidate-retry-v5.mjs --fixes-only
+          git diff --cached --check
+          node scripts/test-candidate-retry-v5.mjs | tee candidate-green-source.json.txt
+          cp build/candidate-retry-generated.inc build/candidate-green-generated.inc
+          git diff --cached --binary | sha256sum | tee candidate-green-materialized.sha256
+      - name: Compile the same assertions against corrected production behavior
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 windows/tests/tsf_contract_test.cpp /Fe:build/gate-green.exe /Fo:build/gate-green.obj
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DUNICODE /D_UNICODE /Icore/include windows/tests/candidate_retry_com_test.cpp /Fe:build/candidate-green.exe /Fo:build/candidate-green.obj /link ole32.lib oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+      - name: Require green results without weakening assertions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & .\build\gate-green.exe 2>&1 | Tee-Object candidate-gate-green.txt
+          $gate = $LASTEXITCODE
+          & .\build\candidate-green.exe 2>&1 | Tee-Object candidate-sdk-green.txt
+          $sdk = $LASTEXITCODE
+          if ($gate -ne 0 -or $sdk -ne 0) { throw "Corrected production behavior still fails; gate=$gate sdk=$sdk" }
+          if (-not (Select-String -Path candidate-sdk-green.txt -Pattern '^CANDIDATE_RETRY_SDK_RESULT=PASS')) { throw 'Missing compiled SDK success marker' }
+          "FIXED_BEHAVIOR_GREEN gate=$gate sdk=$sdk production-functions=verbatim SearchHost=NOT_TESTED pixels=NOT_TESTED release-acceptance=NOT_RUN" | Tee-Object candidate-green-result.txt
+      - name: Retain exact source hashes and red-green evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: v5-candidate-retry-sdk-evidence
+          path: |
+            candidate-*.txt
+            candidate-*.sha256
+            build/candidate-*-generated.inc
+          if-no-files-found: warn
+          retention-days: 3
