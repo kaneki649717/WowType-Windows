@@ -25,7 +25,6 @@ fn v5_ranking_fuzzy_long_tail_never_becomes_a_fake_exact_personal_pick() {
     let at = now_ms(); let from_beam = e.query_plain("silin", true, at).unwrap();
     assert!(from_beam.iter().any(|c| c.text == "思林"));
     assert!(!from_beam.iter().any(|c| c.text == "石林"), "fixture must force the appended path: {from_beam:?}");
-    // Real pipeline sets consumed bytes and calls append_more; no forged metadata.
     let mut from_beam = e.pinyin_candidates("silin", None, true, Some(from_beam), at).unwrap();
     let fuzzy = from_beam.iter().find(|c| c.text == "石林").expect("real fuzzy tail recalled");
     assert!(fuzzy.features.fuzzy, "FuzzyLexicon tail must not be relabeled exact: {fuzzy:?}"); assert_eq!(fuzzy.features.coverage_score, 1.0);
@@ -59,5 +58,20 @@ fn v5_ranking_positive_prefix_tail_preserves_completion_and_non_fuzzy_metadata()
     let chosen = tail.iter().find(|c| c.text == "备份").expect("real appended prefix word");
     assert_eq!(chosen.features.coverage_score, 1.0); assert!(chosen.features.prefix_completion > 0.0); assert!(!chosen.features.fuzzy, "completion isn't fuzzy: {chosen:?}");
     assert_eq!(e.input("beif")[0].text, "备份");
+    e.save_learning().unwrap(); drop(e); std::fs::remove_dir_all(&dir).unwrap();
+}
+#[test]
+fn v5_ranking_exact_syllable_reserve_does_not_clip_compatible_positive_prefix() {
+    let dir = store("exact-syllable-cap");
+    let lex = MemoryLexicon::from_tsv_str("li\t里\t1000000000\nlia\t俩\t1\n").unwrap();
+    let mut e = Engine::new(Arc::new(lex), Arc::new(BigramLm::default())).with_config(EngineConfig {
+        beam: BeamConfig { beam_size: 1, max_expansions_per_state: 1, ..BeamConfig::default() },
+        max_candidates: 100, prefix_candidates: 0, more_candidates: false, english_candidate: false, typo_correction: false, ..EngineConfig::default()
+    });
+    e.start_learning_store(&dir).unwrap(); e.save_learning().unwrap();
+    assert_eq!(e.input("li")[0].text, "里"); assert_eq!(e.input("lia")[0].text, "俩");
+    choose(&e, "lia", "俩"); assert_eq!(e.personal_pick_count("俩"), 1); e.set_max_candidates(1);
+    let cs = e.input("li"); assert_eq!(cs[0].text, "俩", "EXACT_SYLLABLE_CAP must keep compatible confirmed prefix1 over full0");
+    assert!(cs[0].features.prefix_completion > 0.0); assert_eq!(cs[0].features.typo_count, 0.0);
     e.save_learning().unwrap(); drop(e); std::fs::remove_dir_all(&dir).unwrap();
 }
