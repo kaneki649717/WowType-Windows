@@ -26,8 +26,11 @@
 // AttachThreadInput, registry changes, registration, or product changes are used.
 // GetWindowBand is undocumented and explicitly NOT observed. GetTextExt is only
 // requested AFTER the first input/settled candidate observation, never as warmup.
+// UI evidence is frozen before that geometry request and the numeric commit;
+// later callbacks/state cannot retroactively validate the initial observation.
 // If the first-round keyboard gate/commit fails, Search drawing is INCONCLUSIVE:
 // repair that upstream failure and rerun this SAME probe, not a recovery loop.
+// A sampled closed compartment is logged as an observation, not a causal proof.
 //
 // Exit: 0 requested observation obtained (NOT pixel/Search compatibility proof),
 // 10 upstream keyboard/commit failure; 11 requested UI evidence not observed;
@@ -553,7 +556,10 @@ int run(const Options& options) {
     if (options.holdMs) pump(options.holdMs);
     sink->inspectActive("held-before-geometry");
     scanNative("held-before-geometry", sink->evidence());
-    // First-round input/UI observations are already recorded before this read lock.
+    // Freeze the primary UI evidence: diagnostic read locks and commit callbacks
+    // must not make an earlier missing candidate observation appear successful.
+    const Evidence firstRound = sink->evidence();
+    std::puts("UI_EVIDENCE_FROZEN=before-geometry-and-numeric-commit");
     Gate afterReading;
     const auto context = snapshot(tsf, "after-first-reading", afterReading);
     geometry(tsf, context.Get());
@@ -564,15 +570,15 @@ int run(const Options& options) {
     Gate afterCommit;
     snapshot(tsf, "after-numeric-commit", afterCommit);
     scanNative("after-numeric-commit", sink->evidence());
-    const Evidence& evidence = sink->evidence();
-    std::printf("SUMMARY control=%s show=%s begins=%u updates=%u ends=%u target-reads=%u max-candidates=%u candidate-data-proven=%d native-created=%d native-visible=%d native-plausible-window-state=%d keyboard-expected-nihao=%d pixels=NOT_OBSERVED SearchHost=NOT_TESTED\n",
+    const Evidence& lifecycle = sink->evidence();
+    const Evidence& evidence = firstRound;
+    std::printf("SUMMARY control=%s show=%s lifecycle-begins=%u lifecycle-updates=%u lifecycle-ends=%u first-round-target-reads=%u first-round-max-candidates=%u first-round-candidate-data-proven=%d first-round-native-created=%d first-round-native-visible=%d first-round-native-plausible-window-state=%d keyboard-expected-nihao=%d ui-evidence-frozen=before-geometry-commit pixels=NOT_OBSERVED SearchHost=NOT_TESTED\n",
         options.rich ? "rich" : "edit", options.show ? "TRUE-native" : "FALSE-host",
-        evidence.begins, evidence.updates, evidence.ends, evidence.targetReads, evidence.maxCandidates,
+        lifecycle.begins, lifecycle.updates, lifecycle.ends, evidence.targetReads, evidence.maxCandidates,
         evidence.dataProven, evidence.nativeCreated, evidence.nativeVisible, evidence.nativePlausible, expected);
     if (!expected) {
         const bool closed = (before.known && before.value == 0) || (afterReading.known && afterReading.value == 0);
-        std::printf("RESULT=%s UI_CONCLUSION=INCONCLUSIVE repair-upstream-and-rerun-same-probe no-recovery-retry\n",
-            closed ? "UPSTREAM_KEYBOARD_GATE" : "UPSTREAM_KEYBOARD_OR_COMMIT");
+        std::printf("RESULT=UPSTREAM_KEYBOARD_OR_COMMIT gate-closed-observed=%d gate-causality=NOT_PROVEN UI_CONCLUSION=INCONCLUSIVE repair-upstream-and-rerun-same-probe no-recovery-retry\n", closed);
         return 10;
     }
     const bool observed = options.show ? evidence.nativePlausible : evidence.dataProven;
@@ -610,7 +616,7 @@ int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment apartment;
     if (FAILED(apartment.hr)) return 21;
-    std::printf("pid=%lu PROBE_VERSION=1 real-OS-TSF own-window-only control=%s show=%s activate-once=%d thread-flags=0x%lX no-warmup no-recovery-switch pixels=NOT_OBSERVED SearchHost=NOT_TESTED\n",
+    std::printf("pid=%lu PROBE_VERSION=2 real-OS-TSF own-window-only control=%s show=%s activate-once=%d thread-flags=0x%lX no-warmup no-recovery-switch pixels=NOT_OBSERVED SearchHost=NOT_TESTED\n",
         GetCurrentProcessId(), options.rich ? "rich" : "edit", options.show ? "native" : "host", options.activateOnce, options.threadFlags);
     return run(options);
 }
