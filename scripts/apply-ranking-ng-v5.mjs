@@ -85,7 +85,7 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
                     if completion > 0 || abbrev > 0 {
                         // This is an indexed match scan, not a 4096-entry cap:
                         // broad initials may visit many matches. No dictionary
-                        // global scan; copy entries only for a matching pick.
+                        // global scan; copy a query's entries only after a hit.
                         let mut has_pick = false;
                         engine.lexicon.visit(query, false, &mut |word, _| { has_pick |= picks.get(word).copied().unwrap_or(0) > 0; });
                         if has_pick {
@@ -130,5 +130,13 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
                 ..Feature::default()
             },
             consumed: word.end,`);
+    // Ordinary pinyin custom words retain their old priority when all counts
+    // are zero; explicit opaque custom codes still prepend later, unchanged.
+    s.replace('        self.promote_personal_frequency(&mut deduped);\n        self.promote_custom(&mut deduped);', '        self.promote_custom(&mut deduped);\n        self.promote_personal_frequency(&mut deduped);');
+    s.replace('            self.promote_personal_frequency(&mut merged);\n            self.promote_custom(&mut merged);', '            self.promote_custom(&mut merged);\n            self.promote_personal_frequency(&mut merged);');
+    s.replace('        self.promote_personal_frequency(&mut result);\n        self.promote_custom(&mut result);', '        self.promote_custom(&mut result);\n        self.promote_personal_frequency(&mut result);');
+    // Preserve the legitimate exact syllable, but rank compatible confirmed
+    // prefixes before this early cap, not only after it has lost the pick.
+    s.replace('        found.splice(0..0, extra);\n        found.truncate(self.config.max_candidates.max(1));', '        found.splice(0..0, extra);\n        self.promote_personal_frequency(found);\n        found.truncate(self.config.max_candidates.max(1));');
   });
 }
