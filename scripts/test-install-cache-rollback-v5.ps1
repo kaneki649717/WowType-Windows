@@ -1,270 +1,208 @@
+# Disposable-runner regression: execute the real product installer/rollback,
+# changing only the single registration call in a test-only package clone.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$PayloadRoot,
-    [Parameter(Mandatory = $true)][string]$MaterializedInstaller,
-    [Parameter(Mandatory = $true)][string]$BaselineInstallerSha256,
-    [Parameter(Mandatory = $true)][string]$ArtifactZipDigest,
-    [string]$EvidencePath = (Join-Path $env:RUNNER_TEMP 'install-cache-rollback-evidence')
+    [Parameter(Mandatory=$true)][string]$PayloadRoot,
+    [Parameter(Mandatory=$true)][string]$MaterializedInstaller,
+    [Parameter(Mandatory=$true)][string]$BaselineInstallerSha256,
+    [Parameter(Mandatory=$true)][string]$ArtifactZipDigest,
+    [string]$EvidencePath=(Join-Path $env:RUNNER_TEMP 'install-cache-rollback-evidence')
 )
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference='Stop'
 Set-StrictMode -Version 2.0
-if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
-    $PSNativeCommandUseErrorActionPreference = $false
+if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) { $PSNativeCommandUseErrorActionPreference=$false }
+$script:assertions=0
+$tipSha='5109bf3fa1c56685895c61e2f00ad55019afb3974d558b49c72f99d185258ac0'
+$faultMarker='V5_EXPECTED_AFTER_CACHE_BEFORE_REGISTRATION'
+function Check([bool]$ok,[string]$name) {
+    ++$script:assertions
+    if (-not $ok) { throw "ASSERTION FAILED: $name" }
+    Write-Host "PASS $name"
 }
-$script:AssertionCount = 0
-$script:TipSha256 = '5109bf3fa1c56685895c61e2f00ad55019afb3974d558b49c72f99d185258ac0'
-$script:FaultMarker = 'V5_EXPECTED_AFTER_CACHE_BEFORE_REGISTRATION'
-
-function Assert-Check([bool]$Condition, [string]$Name) {
-    $script:AssertionCount++
-    if (-not $Condition) { throw "ASSERTION FAILED: $Name" }
-    Write-Host "PASS $Name"
+function Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function ReadUtf8([string]$path) {
+    $b=[IO.File]::ReadAllBytes($path)
+    $bom=$b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191
+    $offset=if($bom){3}else{0}
+    $utf8=New-Object Text.UTF8Encoding($false,$true)
+    [pscustomobject]@{Text=$utf8.GetString($b,$offset,$b.Length-$offset);Bom=$bom}
 }
-function Get-Sha256([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+function WriteUtf8([string]$path,[string]$text,[bool]$bom=$false) {
+    $encoding=New-Object Text.UTF8Encoding($bom,$true)
+    [IO.File]::WriteAllText($path,$text,$encoding)
 }
-function Get-Utf8State([string]$Path) {
-    $bytes = [IO.File]::ReadAllBytes($Path)
-    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-    $offset = if ($bom) { 3 } else { 0 }
-    $encoding = New-Object System.Text.UTF8Encoding($false, $true)
-    return [pscustomobject]@{ Text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset); Bom = $bom }
-}
-function Set-Utf8State([string]$Path, [string]$Text, [bool]$Bom) {
-    $encoding = New-Object System.Text.UTF8Encoding($false, $true)
-    $body = $encoding.GetBytes($Text)
-    if (-not $Bom) { [IO.File]::WriteAllBytes($Path, $body); return }
-    $prefix = [byte[]](0xEF, 0xBB, 0xBF)
-    $all = New-Object byte[] ($prefix.Length + $body.Length)
-    [Array]::Copy($prefix, 0, $all, 0, $prefix.Length)
-    [Array]::Copy($body, 0, $all, $prefix.Length, $body.Length)
-    [IO.File]::WriteAllBytes($Path, $all)
-}
-function Set-InstallChecksum([string]$Root, [string]$Digest) {
-    $manifest = Join-Path $Root 'SHA256SUMS'
-    $state = Get-Utf8State $manifest
-    $parts = [regex]::Split($state.Text, '(\r\n|\n|\r)')
-    $rowCount = 0
-    for ($i = 0; $i -lt $parts.Length; $i += 2) {
-        if ($parts[$i] -match '^([a-fA-F0-9]{64})  install\.ps1$') {
-            $parts[$i] = $Digest.ToLowerInvariant() + '  install.ps1'
-            $rowCount++
+function UpdateChecksum([string]$root) {
+    $path=Join-Path $root 'SHA256SUMS'
+    $state=ReadUtf8 $path
+    $parts=[regex]::Split($state.Text,'(\r\n|\n|\r)')
+    $rows=0
+    for($i=0;$i -lt $parts.Length;$i+=2) {
+        if($parts[$i] -match '^[a-fA-F0-9]{64}  install\.ps1$') {
+            $parts[$i]=(Hash (Join-Path $root 'install.ps1'))+'  install.ps1'
+            ++$rows
         }
     }
-    if ($rowCount -ne 1) { throw "Expected exactly one install.ps1 checksum row; found $rowCount." }
-    Set-Utf8State $manifest ($parts -join '') $state.Bom
+    if($rows -ne 1){throw "Installer checksum row count=$rows"}
+    WriteUtf8 $path ($parts -join '') $state.Bom
 }
-function Get-PayloadMap([string]$Root) {
-    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-    $manifest = Join-Path $fullRoot 'SHA256SUMS'
-    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing SHA256SUMS: $fullRoot" }
-    $map = @{}
-    foreach ($line in Get-Content -LiteralPath $manifest -Encoding UTF8) {
-        if ($line -notmatch '^([a-fA-F0-9]{64})  (.+)$') { throw 'Malformed SHA256SUMS row.' }
-        $digest = $Matches[1].ToLowerInvariant()
-        $relative = $Matches[2].Replace('/', '\')
-        if ($relative -match '(^[\\/]|:|(^|\\)\.\.?($|\\))' -or $relative -match '[<>"|?*\x00-\x1f]|[ .]($|\\)' -or $map.ContainsKey($relative)) {
-            throw "Unsafe or duplicate payload path: $relative"
-        }
-        $path = Join-Path $fullRoot $relative
-        $fullPath = [IO.Path]::GetFullPath($path)
-        if (-not $fullPath.StartsWith($fullRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "Payload escaped root: $relative" }
-        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { throw "Missing payload file: $relative" }
-        $item = Get-Item -LiteralPath $fullPath -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked payload file: $relative" }
-        if ((Get-Sha256 $fullPath) -ne $digest) { throw "SHA256SUMS mismatch: $relative" }
-        $map[$relative] = $digest
+function Payload([string]$root) {
+    $base=[IO.Path]::GetFullPath($root).TrimEnd('\')
+    $map=@{}
+    foreach($line in Get-Content -LiteralPath (Join-Path $base 'SHA256SUMS') -Encoding UTF8) {
+        if($line -notmatch '^([a-fA-F0-9]{64})  (.+)$'){throw 'Malformed manifest row'}
+        $digest=$Matches[1].ToLowerInvariant();$name=$Matches[2].Replace('/','\')
+        if($name -match '(^[\\/]|:|(^|\\)\.\.?($|\\)|[<>"|?*\x00-\x1f]|[ .]($|\\))' -or $map.ContainsKey($name)){throw "Unsafe/duplicate manifest path: $name"}
+        $file=[IO.Path]::GetFullPath((Join-Path $base $name))
+        if(-not $file.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Escaping manifest path'}
+        if(-not(Test-Path -LiteralPath $file -PathType Leaf)){throw "Missing package file: $name"}
+        if((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Linked payload: $name"}
+        if((Hash $file) -ne $digest){throw "Manifest digest mismatch: $name"}
+        $map[$name]=$digest
     }
-    foreach ($required in @('wowtype.dll', 'install.ps1', 'install_and_verify.ps1', 'uninstall.ps1', 'data\lexicon.tsv', 'data\s2t.tsv', 'tools\wowtype-check.exe', 'tools\wowtype_core.dll')) {
-        if (-not $map.ContainsKey($required)) { throw "Required payload entry missing: $required" }
+    foreach($required in @('wowtype.dll','install.ps1','install_and_verify.ps1','uninstall.ps1','data\lexicon.tsv','data\s2t.tsv','tools\wowtype-check.exe','tools\wowtype_core.dll')) {
+        if(-not $map.ContainsKey($required)){throw "Missing required payload: $required"}
     }
     return $map
 }
-function Get-TreeMap([string]$Root) {
-    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-    $map = @{}
-    foreach ($item in @(Get-ChildItem -LiteralPath $fullRoot -Recurse -Force -File)) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected reparse-point file in test tree: $($item.FullName)" }
-        $relative = $item.FullName.Substring($fullRoot.Length + 1).Replace('/', '\')
-        $map[$relative] = Get-Sha256 $item.FullName
+function Tree([string]$root) {
+    $base=[IO.Path]::GetFullPath($root).TrimEnd('\');$map=@{}
+    foreach($item in Get-ChildItem -LiteralPath $base -File -Force -Recurse) {
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked test clone file'}
+        $map[$item.FullName.Substring($base.Length+1)]=Hash $item.FullName
     }
     return $map
 }
-function Copy-Tree([string]$Source, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) { throw "Refusing to overwrite test clone: $Destination" }
-    New-Item -ItemType Directory -Path $Destination | Out-Null
-    foreach ($item in @(Get-ChildItem -LiteralPath $Source -Force)) {
-        Copy-Item -LiteralPath $item.FullName -Destination $Destination -Recurse -Force
+function Clone([string]$source,[string]$dest) {
+    if(Test-Path -LiteralPath $dest){throw 'Test clone already exists'}
+    New-Item -ItemType Directory -Path $dest | Out-Null
+    foreach($item in Get-ChildItem -LiteralPath $source -Force){Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force}
+}
+function OnlyInstallerChanged([string]$source,[string]$clone) {
+    $a=Tree $source;$b=Tree $clone
+    Check ($a.Count -eq $b.Count) 'test clone preserves file set'
+    foreach($name in $a.Keys) {
+        if(-not $b.ContainsKey($name)){throw "Clone missing $name"}
+        if($name -in @('install.ps1','SHA256SUMS')) {
+            Check ($a[$name] -ne $b[$name]) "test clone deliberately changes $name"
+        } elseif($a[$name] -ne $b[$name]){throw "Unexpected clone mutation: $name"}
     }
+    Check $true 'all other packaged file bytes remain unchanged'
 }
-function Assert-TreeOnlyExpectedChanges([string]$Before, [string]$After, [string[]]$Allowed) {
-    $left = Get-TreeMap $Before
-    $right = Get-TreeMap $After
-    if ($left.Count -ne $right.Count) { throw "Clone file count changed: $Before -> $After" }
-    foreach ($relative in $left.Keys) {
-        if (-not $right.ContainsKey($relative)) { throw "Clone file missing: $relative" }
-        if ($Allowed -contains $relative) { continue }
-        if ($left[$relative] -ne $right[$relative]) { throw "Unexpected clone mutation: $relative" }
-    }
-    foreach ($relative in $Allowed) {
-        if (-not $left.ContainsKey($relative) -or -not $right.ContainsKey($relative)) { throw "Expected mutable clone file missing: $relative" }
-        if ($left[$relative] -eq $right[$relative]) { throw "Expected clone mutation did not occur: $relative" }
-    }
+function Install([string]$script,[string]$target,[string]$log) {
+    $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $old=$ErrorActionPreference;$ErrorActionPreference='Continue'
+    try{$lines=@(& $exe -NoProfile -File $script -Target $target 2>&1);$code=$LASTEXITCODE}finally{$ErrorActionPreference=$old}
+    $text=($lines | ForEach-Object{$_.ToString()}) -join [Environment]::NewLine
+    WriteUtf8 $log $text
+    [pscustomobject]@{Code=$code;Text=$text}
 }
-function Invoke-Installer([string]$Installer, [string]$Target, [string]$LogPath) {
-    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $oldPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $lines = @(& $powershell -NoProfile -File $Installer -Target $Target 2>&1)
-        $exitCode = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $oldPreference }
-    $output = ($lines | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-    [IO.File]::WriteAllText($LogPath, $output, (New-Object System.Text.UTF8Encoding($false)))
-    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output; Log = $LogPath }
+function Server([string]$key){if(Test-Path -LiteralPath $key){[string](Get-Item -LiteralPath $key).GetValue('')}else{$null}}
+
+if($env:OS -ne 'Windows_NT' -or [IntPtr]::Size -ne 8){throw 'Requires disposable 64-bit Windows runner'}
+$baseline=Payload $PayloadRoot
+Check ($baseline['install.ps1'] -eq $BaselineInstallerSha256.ToLowerInvariant()) 'original artifact installer matches source baseline'
+Check ($baseline['wowtype.dll'] -eq $tipSha) 'original artifact TIP binary is pinned'
+Check ((Hash $MaterializedInstaller) -ne $BaselineInstallerSha256.ToLowerInvariant()) 'only materialized installer differs from baseline'
+Check ($ArtifactZipDigest -eq 'sha256:61631c88ba6f07a41aec28ab94f5de7934e09c90c430db2a4a9d8f4b016d333b') 'workflow supplied pinned artifact ZIP digest'
+Check (-not(Test-Path -LiteralPath (Join-Path $PayloadRoot 'data\lexicon.tsv.wcache'))) 'original package has no derived cache'
+New-Item -ItemType Directory -Path $EvidencePath -Force | Out-Null
+$work=Join-Path $env:RUNNER_TEMP ('cache-rollback-'+[Guid]::NewGuid().ToString('N'))
+$prepared=Join-Path $work 'prepared';$faultRoot=Join-Path $work 'fault-clone'
+New-Item -ItemType Directory -Path $work | Out-Null
+Clone $PayloadRoot $prepared
+Copy-Item -LiteralPath $MaterializedInstaller -Destination (Join-Path $prepared 'install.ps1') -Force
+UpdateChecksum $prepared
+$preparedMap=Payload $prepared
+OnlyInstallerChanged $PayloadRoot $prepared
+Check ($preparedMap['wowtype.dll'] -eq $tipSha) 'corrected installer package uses unchanged production TIP'
+
+# All runtime paths are fresh fixture-owned directories. No user profile data.
+$targetName='WowType-Install-Cache-Rollback-'+[Guid]::NewGuid().ToString('N')
+$target=Join-Path $env:ProgramFiles $targetName
+if(Test-Path -LiteralPath $target){throw 'Refuse to overwrite existing target'}
+$local=Join-Path $work 'localappdata';$data=Join-Path $work 'data'
+New-Item -ItemType Directory -Path $local,$data | Out-Null
+$env:LOCALAPPDATA=$local;$env:WOWTYPE_DATA_DIR=$data
+WriteUtf8 (Join-Path $data 'wowtype.conf') "InitialMode=Chinese`nWindowMode=Same`nCheckUpdate=False`nTypingStats=False`nDeveloperMode=False`nTranslate=False`nVoice=False`n"
+$key='Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
+if(Test-Path -LiteralPath $key){throw 'Fresh runner has prior WowType registration; refusing to alter it'}
+$normal=Install (Join-Path $prepared 'install.ps1') $target (Join-Path $EvidencePath 'normal-install.log')
+Check ($normal.Code -eq 0) 'official installer completed real normal install'
+Check ($normal.Text.Contains('BUNDLED_LEXICON_CACHE_PREPARED')) 'official install generated cache before registration'
+$cache=Join-Path $target 'data\lexicon.tsv.wcache'
+Check (Test-Path -LiteralPath $cache -PathType Leaf) 'normal installed derived cache exists'
+Check (-not((Get-Item -LiteralPath $cache -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'normal installed cache is regular file'
+$generatedCacheSha=Hash $cache
+$before=Payload $target;$manifestSha=Hash (Join-Path $target 'SHA256SUMS')
+$oldServer=Server $key
+Check ($oldServer -eq (Join-Path $target 'wowtype.dll')) 'baseline COM server points to fixture target'
+# Unique invalid ASCII bytes are intentional: restoration cannot accidentally
+# pass because a freshly rebuilt cache happened to equal the previous cache.
+WriteUtf8 $cache ('fixture-owned-old-cache:'+ [Guid]::NewGuid().ToString('N'))
+$oldCacheSha=Hash $cache
+$marker=Join-Path $target 'rollback-unknown.marker'
+WriteUtf8 $marker ('fixture-owned-unknown:'+ [Guid]::NewGuid().ToString('N'))
+$unknownSha=Hash $marker
+
+Clone $prepared $faultRoot
+$faultInstaller=Join-Path $faultRoot 'install.ps1';$state=ReadUtf8 $faultInstaller
+$anchor='Invoke-Regsvr32 @(''/s'', "`"$dll`"")'
+$at=$state.Text.IndexOf($anchor,[StringComparison]::Ordinal)
+if($at -lt 0 -or $state.Text.IndexOf($anchor,$at+$anchor.Length,[StringComparison]::Ordinal) -ge 0){throw 'Registration fault anchor must be unique'}
+# Observe only this test target at the real post-file-moves boundary. All
+# rollback code, calls, catch blocks and restoration semantics stay untouched.
+$replacement=@'
+$testCache = Join-Path $Target 'data\lexicon.tsv.wcache'
+            if (-not (Test-Path -LiteralPath $testCache -PathType Leaf)) { throw 'V5_BOUNDARY_MISSING_CACHE' }
+            $testCacheHash = (Get-FileHash -LiteralPath $testCache -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($testCacheHash -eq '__OLD_CACHE_SHA__') { throw 'V5_BOUNDARY_CACHE_NOT_REPLACED' }
+            $testBackup = @(Get-ChildItem -LiteralPath (Split-Path -Parent $testCache) -File | Where-Object { $_.Name -like 'lexicon.tsv.wcache.old-*' })
+            if ($testBackup.Count -ne 1 -or (Get-FileHash -LiteralPath $testBackup[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne '__OLD_CACHE_SHA__') { throw 'V5_BOUNDARY_OLD_CACHE_NOT_BACKED_UP' }
+            if ((Get-FileHash -LiteralPath (Join-Path $Target 'install.ps1') -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Algorithm SHA256).Hash) { throw 'V5_BOUNDARY_INSTALLER_NOT_REPLACED' }
+            Write-Host 'V5_TARGET_CACHE_REPLACED_AND_OLD_BACKUP_WITNESSED'
+            throw 'V5_EXPECTED_AFTER_CACHE_BEFORE_REGISTRATION'
+'@
+$replacement=$replacement.Replace('__OLD_CACHE_SHA__',$oldCacheSha)
+$faultText=$state.Text.Substring(0,$at)+$replacement+$state.Text.Substring($at+$anchor.Length)
+WriteUtf8 $faultInstaller $faultText $state.Bom
+UpdateChecksum $faultRoot
+$faultMap=Payload $faultRoot
+OnlyInstallerChanged $prepared $faultRoot
+Check ($faultMap['wowtype.dll'] -eq $tipSha) 'fault clone keeps original production DLL unchanged'
+$validate=$faultText.IndexOf('[void](Get-Payload $stage)',[StringComparison]::Ordinal)
+$create=$faultText.IndexOf('Initialize-BundledLexiconCache $stage $payload',[StringComparison]::Ordinal)
+$append=$faultText.IndexOf('$payload += ''data\lexicon.tsv.wcache''',[StringComparison]::Ordinal)
+$move=$faultText.LastIndexOf('Move-Item -LiteralPath (Join-Path $stage $relative) -Destination $to',[StringComparison]::Ordinal)
+$flag=$faultText.IndexOf('$registrationAttempted = $true',[StringComparison]::Ordinal)
+Check ($validate -ge 0 -and $validate -lt $create -and $create -lt $append -and $append -lt $move) 'staging validates then builds cache and adds local transaction entry before target moves'
+Check ($move -ge 0 -and $move -lt $flag -and $flag -lt $at) 'fault boundary follows all target moves and original registration-attempt flag'
+
+$failure=Install $faultInstaller $target (Join-Path $EvidencePath 'faulted-upgrade.log')
+Check ($failure.Code -eq 1) 'faulted official installer exits exactly 1'
+Check ($failure.Text.Contains($faultMarker)) 'requested fault marker reached rather than setup or permission error'
+Check ($failure.Text.Contains('BUNDLED_LEXICON_CACHE_PREPARED')) 'fault run completed real cache generation'
+Check ($failure.Text.Contains('V5_TARGET_CACHE_REPLACED_AND_OLD_BACKUP_WITNESSED')) 'new cache and installer installed with old cache backed up before fault'
+Check ($failure.Text.Contains('Installation failed; restoring previous files and registration.')) 'unaltered production rollback catch ran'
+$after=Payload $target
+Check ($before.Count -eq $after.Count) 'rollback restores manifest file count'
+foreach($name in $before.Keys){Check ($after.ContainsKey($name) -and $before[$name] -eq $after[$name]) "rollback restores exact SHA256 $name"}
+Check ((Hash (Join-Path $target 'SHA256SUMS')) -eq $manifestSha) 'rollback restores target manifest bytes'
+Check ((Hash $cache) -eq $oldCacheSha) 'rollback restores exact old sentinel-cache bytes, not generated new cache'
+Check ((Hash $marker) -eq $unknownSha) 'unknown marker remains untouched'
+Check ((Server $key) -eq $oldServer) 'COM InprocServer32 restores baseline target path'
+$stages=@(Get-ChildItem -LiteralPath (Split-Path -Parent $target) -Directory -Force | Where-Object{$_.Name.StartsWith($targetName+'.staging-',[StringComparison]::OrdinalIgnoreCase)})
+Check ($stages.Count -eq 0) 'rollback cleaned its staging directory'
+$backups=@(Get-ChildItem -LiteralPath $target -File -Force -Recurse | Where-Object{$_.Name -like '*.old-*'})
+Check ($backups.Count -eq 0) 'rollback consumed per-file backups cleanly'
+$report=[pscustomobject]@{
+    result='PASS';assertions=$script:assertions;artifactRun=47507259852;artifactId=15927543917
+    artifactZipDigest=$ArtifactZipDigest;tipSha256=$tipSha;baselineInstallerSha256=$BaselineInstallerSha256
+    correctedInstallerSha256=(Hash (Join-Path $prepared 'install.ps1'));trackedFileCount=$before.Count
+    normalCacheSha256=$generatedCacheSha;restoredSentinelCacheSha256=$oldCacheSha;unknownMarkerSha256=$unknownSha
+    restoredComServer=$oldServer;normalInstallExit=$normal.Code;faultExit=$failure.Code;faultMarker=$faultMarker
+    timeoutChildHangInjected=$false;newDllOrRustBuildPerformed=$false
+    boundary='Real normal install and post-cache/post-file-move fault via one test-only call replacement; original production rollback executed. Fault clone not deliverable.'
 }
-function Get-ComServer([string]$Key) {
-    if (-not (Test-Path -LiteralPath $Key)) { return $null }
-    return [string](Get-Item -LiteralPath $Key).GetValue('')
-}
-function Assert-MapEqual([hashtable]$Expected, [hashtable]$Actual, [string]$Label) {
-    Assert-Check ($Expected.Count -eq $Actual.Count) "$Label tracked-file count preserved"
-    foreach ($relative in $Expected.Keys) {
-        Assert-Check ($Actual.ContainsKey($relative)) "$Label contains $relative"
-        Assert-Check ($Expected[$relative] -eq $Actual[$relative]) "$Label exact SHA256 $relative"
-    }
-}
-
-if (-not (Test-Path -LiteralPath $PayloadRoot -PathType Container)) { throw "Payload directory missing: $PayloadRoot" }
-if (-not (Test-Path -LiteralPath $MaterializedInstaller -PathType Leaf)) { throw "Materialized installer missing: $MaterializedInstaller" }
-if ($env:OS -ne 'Windows_NT' -or [IntPtr]::Size -ne 8) { throw 'This fault fixture requires 64-bit Windows.' }
-if ((Get-FileHash -LiteralPath $MaterializedInstaller -Algorithm SHA256).Hash -ine $BaselineInstallerSha256) {
-    throw 'Installer materializer baseline SHA does not match the build payload.'
-}
-$payloadBaseline = Get-PayloadMap $PayloadRoot
-Assert-Check ($payloadBaseline['wowtype.dll'] -eq $script:TipSha256) 'original packaged TIP SHA256 is unchanged'
-Assert-Check (-not (Test-Path -LiteralPath (Join-Path $PayloadRoot 'data\lexicon.tsv.wcache'))) 'build artifact has no pre-existing derived cache'
-Assert-Check ($ArtifactZipDigest -eq 'sha256:61631c88ba6f07a41aec28ab94f5de7934e09c90c430db2a4a9d8f4b016d333b') 'pinned original build artifact digest supplied by workflow'
-
-$evidenceRoot = [IO.Path]::GetFullPath($EvidencePath)
-New-Item -ItemType Directory -Force -Path $evidenceRoot | Out-Null
-$workRoot = Join-Path $env:RUNNER_TEMP ('install-cache-rollback-' + [Guid]::NewGuid().ToString('N'))
-$preparedRoot = Join-Path $workRoot 'prepared-payload'
-$faultRoot = Join-Path $workRoot 'fault-payload'
-New-Item -ItemType Directory -Path $workRoot | Out-Null
-Copy-Tree $PayloadRoot $preparedRoot
-Copy-Item -LiteralPath $MaterializedInstaller -Destination (Join-Path $preparedRoot 'install.ps1') -Force
-Set-InstallChecksum $preparedRoot (Get-Sha256 (Join-Path $preparedRoot 'install.ps1'))
-$preparedMap = Get-PayloadMap $preparedRoot
-Assert-TreeOnlyExpectedChanges $PayloadRoot $preparedRoot @('install.ps1', 'SHA256SUMS')
-Assert-Check ($preparedMap['wowtype.dll'] -eq $script:TipSha256) 'product TIP binary unchanged in corrected package'
-Assert-Check (-not (Test-Path -LiteralPath (Join-Path $preparedRoot 'data\lexicon.tsv.wcache'))) 'corrected source package contains no generated cache'
-
-$targetName = 'WowType-Install-Cache-Rollback-' + [Guid]::NewGuid().ToString('N')
-$target = Join-Path $env:ProgramFiles $targetName
-if (Test-Path -LiteralPath $target) { throw 'Fresh-runner target unexpectedly exists; refusing to overwrite.' }
-$localAppData = Join-Path $env:RUNNER_TEMP 'install-cache-rollback-localappdata'
-$dataDirectory = Join-Path $env:RUNNER_TEMP 'install-cache-rollback-data'
-New-Item -ItemType Directory -Force -Path $localAppData, $dataDirectory | Out-Null
-$env:LOCALAPPDATA = $localAppData
-$env:WOWTYPE_DATA_DIR = $dataDirectory
-$disabledConfig = @(
-    'InitialMode=Chinese', 'WindowMode=Same', 'CheckUpdate=False', 'TypingStats=False',
-    'DeveloperMode=False', 'Translate=False', 'Voice=False'
-)
-[IO.File]::WriteAllText((Join-Path $dataDirectory 'wowtype.conf'), (($disabledConfig -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
-$comKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
-if (Test-Path -LiteralPath $comKey) { throw 'Fresh runner already has WowType COM registration; refusing to alter it.' }
-
-$normalLog = Join-Path $evidenceRoot 'normal-install.log'
-$normal = Invoke-Installer (Join-Path $preparedRoot 'install.ps1') $target $normalLog
-Assert-Check ($normal.ExitCode -eq 0) 'official corrected installer succeeds once in disposable target'
-Assert-Check ($normal.Output.Contains('BUNDLED_LEXICON_CACHE_PREPARED')) 'normal install prepared the bundled cache before registration'
-$cachePath = Join-Path $target 'data\lexicon.tsv.wcache'
-Assert-Check (Test-Path -LiteralPath $cachePath -PathType Leaf) 'normal target has a derived bundled cache'
-$cacheItem = Get-Item -LiteralPath $cachePath -Force
-Assert-Check (-not ($cacheItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'baseline target cache is a regular file'
-$targetManifestMap = Get-PayloadMap $target
-$targetManifestSha = Get-Sha256 (Join-Path $target 'SHA256SUMS')
-$targetCacheSha = Get-Sha256 $cachePath
-$baselineServer = Get-ComServer $comKey
-Assert-Check ($baselineServer -eq (Join-Path $target 'wowtype.dll')) 'baseline COM registration points to this isolated target'
-$unknownMarker = Join-Path $target 'rollback-unknown.marker'
-[IO.File]::WriteAllText($unknownMarker, 'untracked-sentinel:' + [Guid]::NewGuid().ToString('N') + "`n", (New-Object System.Text.UTF8Encoding($false)))
-$unknownSha = Get-Sha256 $unknownMarker
-
-Copy-Tree $preparedRoot $faultRoot
-$faultInstaller = Join-Path $faultRoot 'install.ps1'
-$state = Get-Utf8State $faultInstaller
-$callAnchor = 'Invoke-Regsvr32 @(''/s'', "`"$dll`"")'
-$callPosition = $state.Text.IndexOf($callAnchor, [StringComparison]::Ordinal)
-if ($callPosition -lt 0 -or $state.Text.IndexOf($callAnchor, $callPosition + $callAnchor.Length, [StringComparison]::Ordinal) -ge 0) {
-    throw 'Expected exactly one normal install registration call for fault injection.'
-}
-$faultReplacement = "throw '$script:FaultMarker'"
-$faultText = $state.Text.Substring(0, $callPosition) + $faultReplacement + $state.Text.Substring($callPosition + $callAnchor.Length)
-Set-Utf8State $faultInstaller $faultText $state.Bom
-Set-InstallChecksum $faultRoot (Get-Sha256 $faultInstaller)
-$faultMap = Get-PayloadMap $faultRoot
-Assert-TreeOnlyExpectedChanges $preparedRoot $faultRoot @('install.ps1', 'SHA256SUMS')
-Assert-Check ($faultMap['wowtype.dll'] -eq $script:TipSha256) 'fault clone retains original TIP binary'
-
-$cacheCall = 'Initialize-BundledLexiconCache $stage $payload'
-$payloadAppend = "$payload += 'data\lexicon.tsv.wcache'"
-$stagePayloadValidation = '[void](Get-Payload $stage)'
-$targetMove = 'Move-Item -LiteralPath (Join-Path $stage $relative) -Destination $to'
-$registrationFlag = '$registrationAttempted = $true'
-$cacheCallPosition = $faultText.IndexOf($cacheCall, [StringComparison]::Ordinal)
-$appendPosition = $faultText.IndexOf($payloadAppend, [StringComparison]::Ordinal)
-$validatePosition = $faultText.IndexOf($stagePayloadValidation, [StringComparison]::Ordinal)
-$movePosition = $faultText.LastIndexOf($targetMove, [StringComparison]::Ordinal)
-$registrationFlagPosition = $faultText.IndexOf($registrationFlag, [StringComparison]::Ordinal)
-$faultPosition = $faultText.IndexOf($script:FaultMarker, [StringComparison]::Ordinal)
-Assert-Check ($validatePosition -ge 0 -and $validatePosition -lt $cacheCallPosition) 'staging payload validates before cache generator'
-Assert-Check ($cacheCallPosition -ge 0 -and $cacheCallPosition -lt $appendPosition -and $appendPosition -lt $movePosition) 'generated cache joins local transaction before any target move'
-Assert-Check ($movePosition -ge 0 -and $movePosition -lt $registrationFlagPosition -and $registrationFlagPosition -lt $faultPosition) 'fault call executes after target file moves and registration-attempt flag'
-
-$faultLog = Join-Path $evidenceRoot 'faulted-upgrade.log'
-$fault = Invoke-Installer $faultInstaller $target $faultLog
-Assert-Check ($fault.ExitCode -ne 0) 'faulted official installer exits nonzero'
-Assert-Check ($fault.Output.Contains($script:FaultMarker)) 'fault was the requested post-cache/pre-registration injection, not setup or permission failure'
-Assert-Check ($fault.Output.Contains('BUNDLED_LEXICON_CACHE_PREPARED')) 'fault run completed cache generation before injected failure'
-Assert-Check ($fault.Output.Contains('Installation failed; restoring previous files and registration.')) 'production catch/rollback path ran'
-$afterMap = Get-PayloadMap $target
-Assert-MapEqual $targetManifestMap $afterMap 'rollback restores every pre-existing manifest-tracked file'
-Assert-Check ((Get-Sha256 (Join-Path $target 'SHA256SUMS')) -eq $targetManifestSha) 'rollback restores original target SHA256SUMS bytes'
-Assert-Check ((Get-Sha256 $cachePath) -eq $targetCacheSha) 'rollback restores original derived-cache bytes exactly'
-Assert-Check ((Get-Sha256 $unknownMarker) -eq $unknownSha) 'rollback leaves unrelated unmanifested marker untouched'
-Assert-Check ((Get-ComServer $comKey) -eq $baselineServer) 'rollback restores the baseline COM InprocServer32 path'
-$stagingPrefix = $targetName + '.staging-'
-$leftoverStage = @(Get-ChildItem -LiteralPath (Split-Path -Parent $target) -Directory -Force | Where-Object { $_.Name.StartsWith($stagingPrefix, [StringComparison]::OrdinalIgnoreCase) })
-Assert-Check ($leftoverStage.Count -eq 0) 'completed fault rollback leaves no staging directory'
-$oldFiles = @(Get-ChildItem -LiteralPath $target -Recurse -Force -File | Where-Object { $_.Name -like '*.old-*' })
-Assert-Check ($oldFiles.Count -eq 0) 'completed rollback leaves no per-file backup debris'
-
-$evidence = [pscustomobject]@{
-    result = 'PASS'
-    assertions = $script:AssertionCount
-    artifactRun = 47507259852
-    artifactId = 15927543917
-    artifactZipDigest = $ArtifactZipDigest
-    baselineTipSha256 = $script:TipSha256
-    preparedInstallerSha256 = Get-Sha256 (Join-Path $preparedRoot 'install.ps1')
-    baselineInstallerSha256 = $BaselineInstallerSha256.ToLowerInvariant()
-    target = $target
-    targetTrackedFileCount = $targetManifestMap.Count
-    cacheSha256Restored = $targetCacheSha
-    unknownMarkerSha256Restored = $unknownSha
-    registeredComServerRestored = $baselineServer
-    normalInstallExitCode = $normal.ExitCode
-    injectedFailureExitCode = $fault.ExitCode
-    injectedFaultMarker = $script:FaultMarker
-    runtimeTipShaUnchanged = $true
-    timeoutChildFailureInjected = $false
-    userDataRead = $false
-    userDictionaryRead = $false
-    fullDllOrRustCoreBuiltHere = $false
-    notes = 'Real official installer transaction on disposable Windows runner; fault clone changes only install.ps1 and its checksum row; original DLL unchanged.'
-}
-[IO.File]::WriteAllText((Join-Path $evidenceRoot 'rollback-evidence.json'), ($evidence | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "INSTALL_CACHE_ROLLBACK_RESULT=PASS assertions=$script:AssertionCount failure-exit=$($fault.ExitCode)"
+WriteUtf8 (Join-Path $EvidencePath 'rollback-evidence.json') ($report | ConvertTo-Json -Depth 4)
+Write-Host "INSTALL_CACHE_ROLLBACK_RESULT=PASS assertions=$script:assertions failures=0 expected-fault-exit=$($failure.Code)"
+exit 0
