@@ -1,0 +1,61 @@
+name: WowType bundled lexicon abbreviation smoke
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-v5-bundled-ranking-smoke.yml
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v5-bundled-ranking-smoke
+  cancel-in-progress: true
+jobs:
+  actual-bundled-vocabulary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble the identical final source candidate
+        run: bash scripts/prepare-final-v5.sh
+      - name: Query actual bundled data using the real CLI and shell preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export XDG_DATA_HOME="$RUNNER_TEMP/bundled-smoke-data" XDG_CACHE_HOME="$RUNNER_TEMP/bundled-smoke-cache"
+          export WOWTYPE_DATA_DIR="$RUNNER_TEMP/bundled-smoke-data"
+          unset WOWTYPE_USER_DICT WOWTYPE_LEXICON WOWTYPE_LM WOWTYPE_ARPA WOWTYPE_S2T
+          cargo build --locked -p wowtype-core --no-default-features --bin wowtype-show
+          target/debug/wowtype-show --data dist/data --nnlm dist/data/nnlm.bin --show 1000 --why ng \
+            > build/final-evidence/bundled-ng.log
+          target/debug/wowtype-show --data dist/data --nnlm dist/data/nnlm.bin --show 15 --why \
+            beif bf bfen ma shi lia dia zh ch sh "xi'an" \
+            > build/final-evidence/bundled-other-inputs.log
+          python3 - <<'PY'
+          import pathlib, re
+          line = pathlib.Path('build/final-evidence/bundled-ng.log').read_text(encoding='utf-8').strip()
+          if not line.startswith('ng ['):
+              raise SystemExit('Unexpected actual CLI output; no vocabulary conclusion')
+          candidates = line.split(': ', 1)[-1]
+          ordinals = re.findall(r'(?:^| )(\d+)\.', candidates)
+          assert len(ordinals) > 5, 'Actual bundled ng still has only five candidates'
+          assert re.search(r'(?:^| )\d+\.那个(?:词|句)\[', candidates), 'Actual bundled ng omitted the requested word'
+          for word in ('难过', '年糕'):
+              assert re.search(r'(?:^| )\d+\.' + re.escape(word) + r'(?:词|句)\[', candidates), 'Actual bundled ng missing ' + word
+          first = re.match(r'1\.(.+?)(?:词|句)\[', candidates)
+          assert first and len(first.group(1)) >= 2, 'An unlearned single character still occupies bundled ng first'
+          print('BUNDLED_NG_SMOKE=PASS shown-candidates=' + str(len(ordinals)) + ' requested-words=3 first-is-multi-character=1 user-learning-store=NOT_STARTED')
+          print('Other fixed-input samples retained for inspection; no personal-ranking or Win11-UI acceptance is inferred from this smoke.')
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: actual-bundled-abbreviation-evidence
+          path: build/final-evidence/
+          if-no-files-found: warn
+          retention-days: 5
