@@ -25,20 +25,12 @@ int wmain(int argc, wchar_t **argv) {
     const std::filesystem::path root(argv[1]), isolated(argv[2]);
     std::filesystem::create_directories(isolated);
     SetEnvironmentVariableW(L"LOCALAPPDATA", isolated.c_str()); // This dedicated child only.
-    // Probe documented exports in at most these three verified packaged modules.
-    // Never resolve private addresses or search a host/system module directory.
-    HMODULE module = nullptr;
-    for (const wchar_t *name : {L"wowtype.dll", L"wowtype_core.dll", L"libwowtype_core.dll"}) {
-        const auto dll = root / name;
-        if (!std::filesystem::is_regular_file(dll)) continue;
-        HMODULE candidate = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (candidate && GetProcAddress(candidate, "wowtype_engine_new")) {
-            module = candidate;
-            std::printf("LOAD_MODULE basename=%s public-exports-only=1\n", utf8(name).c_str());
-            break;
-        }
-    }
-    if (!module) { std::puts("SETUP_FAILURE no-packaged-public-engine-ABI"); return 2; }
+    // package.sh explicitly packages the public core ABI under tools/.
+    // The TIP DLL intentionally exposes only its four COM entry points.
+    const auto dll = root / L"tools" / L"wowtype_core.dll";
+    const HMODULE module = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) { std::printf("SETUP_FAILURE packaged-core-module win32=%lu\n", GetLastError()); return 2; }
+    std::puts("LOAD_MODULE relative-path=tools/wowtype_core.dll public-exports-only=1");
     const auto create = api<decltype(&wowtype_engine_new)>(module, "wowtype_engine_new");
     const auto destroy = api<decltype(&wowtype_engine_free)>(module, "wowtype_engine_free");
     const auto english = api<decltype(&wowtype_engine_load_english)>(module, "wowtype_engine_load_english");
