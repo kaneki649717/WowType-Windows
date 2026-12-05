@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <set>
@@ -181,7 +182,8 @@ public:
         value->vt = type;
         if (type == VT_I4) value->lVal = 42;
         if (type == VT_BSTR) value->bstrVal = SysAllocString(L"not an input scope");
-        if (type == VT_UNKNOWN && !nullUnknown) value->punkVal = new ScopeCarrier(hooks, scope.Get(), qiResult, nullInterface);
+        // VariantInit sets vt, not the union: the null test MUST set punkVal.
+        if (type == VT_UNKNOWN) value->punkVal = nullUnknown ? nullptr : new ScopeCarrier(hooks, scope.Get(), qiResult, nullInterface);
         hooks.enter("property.GetValue");
         return result;
     }
