@@ -34,15 +34,29 @@ jobs:
           target/debug/wowtype-show --data dist/data --nnlm dist/data/nnlm.bin --show 1000 --why ng \
             > build/final-evidence/bundled-ng.log
           target/debug/wowtype-show --data dist/data --nnlm dist/data/nnlm.bin --show 15 --why \
-            beif bf bfen ma shi lia dia zh ch sh "xi'an" \
+            niangao beif bf bfen ma shi lia dia zh ch sh "xi'an" \
             > build/final-evidence/bundled-other-inputs.log
           python3 - <<'PY'
-          import pathlib, re
+          import json, pathlib, re
+          selected = {'那个', '难过', '年糕'}
+          records = []
+          with pathlib.Path('dist/data/lexicon.tsv').open(encoding='utf-8-sig') as source:
+              for row in source:
+                  fields = row.rstrip('\r\n').split('\t')
+                  if len(fields) >= 2 and fields[1] in selected:
+                      records.append(fields[:3])
+          pathlib.Path('build/final-evidence/bundled-fixed-word-records.json').write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('BUNDLED_FIXED_WORD_RECORDS=' + json.dumps(records, ensure_ascii=False))
           line = pathlib.Path('build/final-evidence/bundled-ng.log').read_text(encoding='utf-8').strip()
+          print('BUNDLED_NG_OBSERVED=' + line[:4000])
+          other = pathlib.Path('build/final-evidence/bundled-other-inputs.log').read_text(encoding='utf-8')
+          for sample in other.splitlines():
+              print('BUNDLED_FIXED_SAMPLE=' + sample[:1400])
           if not line.startswith('ng ['):
               raise SystemExit('Unexpected actual CLI output; no vocabulary conclusion')
           candidates = line.split(': ', 1)[-1]
           ordinals = re.findall(r'(?:^| )(\d+)\.', candidates)
+          print('BUNDLED_NG_OBSERVED_COUNT=' + str(len(ordinals)))
           assert len(ordinals) > 5, 'Actual bundled ng still has only five candidates'
           assert re.search(r'(?:^| )\d+\.那个(?:词|句)\[', candidates), 'Actual bundled ng omitted the requested word'
           for word in ('难过', '年糕'):
