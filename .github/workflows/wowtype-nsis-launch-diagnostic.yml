@@ -1,0 +1,129 @@
+name: WowType NSIS PowerShell launch differential diagnostic
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-nsis-launch-diagnostic.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: wowtype-nsis-launch-diagnostic
+  cancel-in-progress: true
+jobs:
+  build-launch-variants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 435e480149f0c7b3a1a67de1fca7fb74c267cf5b
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47515498902
+          name: internal-final-v5-installer-and-archive
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/original-final-distribution
+      - name: Verify original payload and install the same NSIS compiler in cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/original-final-distribution"
+          sha256sum --check --strict FINAL-BINARY-SHA256SUMS
+          unzip -q WowType-0.7.14-windows-x64.zip -d "$RUNNER_TEMP/launch-payload"
+          cd "$RUNNER_TEMP/launch-payload/WowType-0.7.14-windows-x64"
+          sha256sum --check --strict SHA256SUMS
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y nsis=3.09-4ubuntu1
+          makensis -VERSION
+      - name: Generate diagnostic-only launch variants with the same payload
+        shell: bash
+        env:
+          PAYLOAD_ROOT: ${{ runner.temp }}/launch-payload/WowType-0.7.14-windows-x64
+          VARIANT_ROOT: ${{ runner.temp }}/nsis-launch-variants
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          original = pathlib.Path('windows/installer/wowtype.nsi').read_text(encoding='utf-8-sig')
+          marker = '  Pop $0\n  ${If} $0 != 0\n'
+          assert original.count(marker) == 1
+          trace = r'''  Pop $0
+            ReadEnvStr $9 "RUNNER_TEMP"
+            FileOpen $8 "$9\nsis-plugin-result.txt" w
+            FileWrite $8 "NSIS_PLUGIN_RESULT=$0$\r$\n"
+            FileWrite $8 "SYSDIR=$SYSDIR$\r$\n"
+            FileWrite $8 "PLUGINSDIR=$PLUGINSDIR$\r$\n"
+            FileClose $8
+            ${If} $0 != 0
+          '''
+          traced = original.replace(marker, trace, 1)
+          for label in ('baseline', 'input-none'):
+              source = traced
+              if label == 'input-none':
+                  needle = '-NoLogo -NoProfile -ExecutionPolicy'
+                  assert source.count(needle) == 2
+                  source = source.replace(needle, '-NoLogo -NoProfile -InputFormat None -ExecutionPolicy', 1)
+              nsi = pathlib.Path('windows/installer') / ('wowtype-launch-' + label + '.nsi')
+              nsi.write_text(source, encoding='utf-8-sig')
+              out = pathlib.Path(os.environ['VARIANT_ROOT']) / label
+              out.mkdir(parents=True)
+              subprocess.run(['makensis', '-V3', '-DAppVersion=0.7.14', '-DSourceDir=' + os.environ['PAYLOAD_ROOT'], '-DOutputDir=' + str(out), str(nsi)], check=True)
+              (out / 'diagnostic-source.nsi').write_text(source, encoding='utf-8-sig')
+          print('DIAGNOSTIC_ONLY: same verified payload, baseline vs one InputFormat switch; neither is a deliverable.')
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: nsis-diagnostic-launch-variants-not-deliverable
+          path: ${{ runner.temp }}/nsis-launch-variants/
+          if-no-files-found: error
+          retention-days: 2
+  run-launch-variant:
+    needs: build-launch-variants
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, input-none]
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: nsis-diagnostic-launch-variants-not-deliverable
+          path: ${{ runner.temp }}/launch-variants
+      - name: Run only this diagnostic launcher on a fresh disposable machine
+        shell: pwsh
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:ProgramFiles 'WowType'
+          if (Test-Path $target) { throw 'Expected fresh diagnostic runner' }
+          $data = Join-Path $env:RUNNER_TEMP 'nsis-variant-data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          $exe = Join-Path $env:RUNNER_TEMP "launch-variants\$env:VARIANT\WowType-0.7.14-windows-x64-setup.exe"
+          $process = Start-Process -FilePath $exe -ArgumentList '/S' -PassThru
+          if (-not $process.WaitForExit(180000)) { throw 'Diagnostic launcher timed out; no fallback or permission changes' }
+          $process.WaitForExit()
+          $code = $process.ExitCode
+          $key = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
+          $server = if (Test-Path $key) { [string](Get-Item $key).GetValue('') } else { '' }
+          "VARIANT=$env:VARIANT SETUP_EXIT=$code TARGET_EXISTS=$(Test-Path $target) COM_SERVER=$server DIAGNOSTIC_ONLY=1" | Tee-Object "$env:RUNNER_TEMP\nsis-variant-summary.txt"
+          if (Test-Path "$env:RUNNER_TEMP\nsis-plugin-result.txt") { Get-Content "$env:RUNNER_TEMP\nsis-plugin-result.txt" }
+          if (Test-Path (Join-Path $target 'wowtype.dll')) { Get-FileHash (Join-Path $target 'wowtype.dll') -Algorithm SHA256 }
+          'NOT_PRODUCT_ACCEPTANCE: record each variant result unchanged; no extracted-script fallback.'
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: nsis-launch-${{ matrix.variant }}-evidence
+          path: |
+            ${{ runner.temp }}/nsis-variant-summary.txt
+            ${{ runner.temp }}/nsis-plugin-result.txt
+          if-no-files-found: warn
+          retention-days: 3
