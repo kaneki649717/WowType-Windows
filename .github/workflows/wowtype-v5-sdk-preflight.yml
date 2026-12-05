@@ -32,10 +32,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Materialize startup and scope fixes
+      - name: Materialize startup and scope fixes and bind tests to production
         shell: bash
-        run: bash scripts/prepare-startup-scope-v5.sh
-      - name: Compile and run actual bootstrap implementation
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/test-input-scope-v5.mjs
+      - name: Compile and run production bootstrap and scope implementations
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
@@ -47,6 +50,10 @@ jobs:
           cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 windows/tests/keyboard_startup_test.cpp /Fe:startup-state.exe
           if errorlevel 1 exit /b 1
           startup-state.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DUNICODE /D_UNICODE /Icore/include windows/tests/input_scope_com_test.cpp /Fe:build/input_scope_com_test.exe /Fo:build/input_scope_com_test.obj /link ole32.lib oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          build\input_scope_com_test.exe
           if errorlevel 1 exit /b 1
           cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_search_ui_probe.cpp /Fe:search-ui-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib dwmapi.lib
           if errorlevel 1 exit /b 1
