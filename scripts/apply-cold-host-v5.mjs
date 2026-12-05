@@ -73,18 +73,24 @@ edit('windows/src/tsf/text_service_preview.inc', s => {
 // calls may reenter even after the final GetForeground result was obtained.
 bool TextService::coldEngineInputCurrent(const FocusReadIdentity &read, uint64_t keyboardFocus,
                                          ITfContext *context) {
-    const auto thread = threadMgr_;
-    const auto focus = focusContext_;
-    const ComPtr<ITfContext> input(context);
+    // Capture pure scalar identity BEFORE any pinning AddRef can reenter.
     const auto *composer = composer_.get();
     const auto client = clientId_;
+    const auto *threadIdentity = threadMgr_.Get();
+    const auto *focusIdentityPointer = focusContext_.Get();
     const auto current = [&] {
         return activated_ && threadFocused_ && keySinkAdvised_ && composer && composer_.get() == composer &&
-               thread && threadMgr_.Get() == thread.Get() && clientId_ == client &&
-               focus && focusContext_.Get() == focus.Get() && input &&
+               threadIdentity && threadMgr_.Get() == threadIdentity && clientId_ == client &&
+               focusIdentityPointer && focusContext_.Get() == focusIdentityPointer && context &&
                read.epoch == activationEpoch_ && read.generation == focusGeneration_ &&
                read.session == focusSession_ && keyboardFocus == keyboardFocusGeneration_ && !around_.password;
     };
+    if (!current()) return false;
+    const auto thread = threadMgr_;
+    if (!current()) return false;
+    const auto focus = focusContext_;
+    if (!current()) return false;
+    const ComPtr<ITfContext> input(context);
     if (!current()) return false;
     ComPtr<IUnknown> inputIdentity, focusIdentity, topIdentity;
     if (input.As(&inputIdentity) != S_OK || !inputIdentity || !current()) return false;
