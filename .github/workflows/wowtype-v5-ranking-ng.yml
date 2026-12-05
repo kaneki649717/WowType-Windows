@@ -6,6 +6,7 @@ on:
     paths:
       - scripts/apply-ranking-ng-v5.mjs
       - core/src/ranking_ng_v5_tests.rs
+      - core/src/ranking_ng_v5_fuzzy_tests.rs
       - .github/workflows/wowtype-v5-ranking-ng.yml
 permissions:
   contents: read
@@ -21,6 +22,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p build/ranking-evidence
+          printf '%s\n' "$GITHUB_SHA" > build/ranking-evidence/base-sha.txt
           bash scripts/prepare-startup-scope-v5.sh
           node scripts/apply-input-privacy-v5.mjs
           node scripts/apply-candidate-retry-v5.mjs
@@ -29,28 +32,27 @@ jobs:
           node scripts/apply-install-cache-v5.mjs
           node scripts/apply-ranking-ng-v5.mjs --tests-only
           git diff --cached --check
-          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs
+          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs | tee build/ranking-evidence/materialized-before.txt
       - name: Compile real Rust tests before behavioral red
         run: cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ --no-run
       - name: Prove behavior red and independent Composer C ABI red
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
           set +e
-          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture 2>&1 | tee build/rust-before.log
+          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture 2>&1 | tee build/ranking-evidence/rust-before.log
           status=${PIPESTATUS[0]}
           set -e
           test "$status" = 101
-          grep -q 'test result: FAILED' build/rust-before.log
+          grep -q 'test result: FAILED' build/ranking-evidence/rust-before.log
           cargo build --locked -p wowtype-core --no-default-features
           c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-before
           set +e
-          build/personal-rank-before 2>&1 | tee build/cabi-before.log
+          build/personal-rank-before 2>&1 | tee build/ranking-evidence/cabi-before.log
           status=${PIPESTATUS[0]}
           set -e
           test "$status" = 1
-          grep -q '^FAIL ONE_PICK_BEIF_FIRST$' build/cabi-before.log
+          grep -q '^FAIL ONE_PICK_BEIF_FIRST$' build/ranking-evidence/cabi-before.log
       - name: Apply ranking fixes only
         run: node scripts/apply-ranking-ng-v5.mjs --fixes-only
       - name: Prove same Rust and C ABI tests green
@@ -58,14 +60,16 @@ jobs:
         run: |
           set -euo pipefail
           git diff --cached --check
-          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs
-          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture
+          git hash-object core/src/lib.rs core/src/graph.rs core/src/beam.rs | tee build/ranking-evidence/materialized-after.txt
+          git diff --cached --binary > build/ranking-evidence/materialized.patch
+          sha256sum build/ranking-evidence/materialized.patch | tee build/ranking-evidence/materialized-sha256.txt
+          cargo test --locked -p wowtype-core --no-default-features --lib v5_ranking_ -- --nocapture 2>&1 | tee build/ranking-evidence/rust-after.log
           cargo build --locked -p wowtype-core --no-default-features
           c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-after
-          build/personal-rank-after
-          cargo test --locked -p wowtype-core --no-default-features
+          build/personal-rank-after 2>&1 | tee build/ranking-evidence/cabi-after.log
+          cargo test --locked -p wowtype-core --no-default-features 2>&1 | tee build/ranking-evidence/core-suite.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ranking-ng-evidence
-          path: build/*before.log
+          path: build/ranking-evidence/
