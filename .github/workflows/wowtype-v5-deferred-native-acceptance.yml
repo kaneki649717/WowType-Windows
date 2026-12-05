@@ -15,7 +15,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  source-check:
+    uses: ./.github/workflows/wowtype-v5-cold-source-check.yml
   build:
+    needs: source-check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -94,6 +97,10 @@ jobs:
             windows/src/common/*.cpp windows/tests/cold_engine_contract_test.cpp \
             target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/cold-after
           build/cold-after 2>&1 | tee /workspace/build-logs/cold-after.log
+          c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common \
+            windows/src/common/*.cpp windows/tests/cold_composer_fifo_test.cpp \
+            target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/cold-fifo
+          build/cold-fifo 2>&1 | tee /workspace/build-logs/cold-fifo.log
           bash windows/build-docker.sh
           bash windows/test.sh 2>&1 | tee /workspace/build-logs/composer-small.log
           bash scripts/abi-smoke.sh

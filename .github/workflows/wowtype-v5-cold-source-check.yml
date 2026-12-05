@@ -1,6 +1,7 @@
 name: WowType v5 exact cold-source materialization check
 
 'on':
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [fix/windows-tsf-root-cause-v5]
@@ -11,7 +12,7 @@ name: WowType v5 exact cold-source materialization check
 permissions:
   contents: read
 concurrency:
-  group: wowtype-v5-cold-source-check
+  group: wowtype-v5-cold-source-check-${{ github.workflow }}
   cancel-in-progress: true
 jobs:
   verify-exact-source:
