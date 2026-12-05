@@ -9,6 +9,7 @@ for materializer in \
   apply-cold-composer-v5.mjs \
   apply-cold-host-v5.mjs \
   apply-install-cache-v5.mjs \
+  apply-installer-runtime-v5.mjs \
   apply-ranking-ng-v5.mjs; do
   node --check "scripts/$materializer"
   node "scripts/$materializer"

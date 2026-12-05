@@ -1,24 +1,26 @@
-Final v5 verification request — 2026-12-05
+Final v5 verification revision 2 — 2026-12-05
 
-Frozen product ranking source: 10c5031b817dec7a3f96bb3543f376e054b9267d
-All product materializers are assembled by scripts/prepare-final-v5.sh.
+Previous producer 435e480 / run47515498902 passed complete source/core/full-feature
+build, ABI155, PE, data manifest, original three-round cold input and four UI routes.
+Its real EXE revealed a separate module-discovery failure under a PS7 parent.
 
-Prerequisites independently read before this trigger:
-- Ranking run 47514863737: identical 10 Rust tests red -> green; original
-  Composer/C ABI fixture 19 assertions, 7 failures -> 0 failures; complete
-  no-default core suite 578 passed and 1 pre-existing ignored test.
-- Actual bundled vocabulary + NNLM + shell preset run 47515257078:
-  ng 351 candidates, 那个 first, 年糕 at ordinal 56; unchanged assertions pass.
-- Cold startup + candidate protocol combination run 47509867265:
-  latest AddRef-fenced DLL with staging-index installer, original fresh-process
-  EDIT/RichEdit cold and recovery sequences plus all four native/host routes pass.
-- SDK cold-host run 47507259877: same 232 assertions, 0 failures.
-- Installer rollback run 47512548644: 71 assertions, 0 failures; expected fault
-  exits 1 and restores tracked bytes, old cache, unknown marker, and COM path.
+Confirmed without changing EXE c5cd69508b29d60e88ba6fa7c8f3d55d118ab96c14c73b7f230bd4f400aa4225:
+run47519023877 inherited module path exits1 before installation; removing only
+that child environment variable lets the same binary install (exit0).
+Inner trace run47518482240 identifies Get-FileHash command discovery as the cause.
 
-Execute the one-source full-feature build, exact ABI/PE/config gates, official
-package creation, and original Windows input sequence without extra warmup.
-Do not merge main, publish a Release, auto-install on the user's machine,
-or turn the resulting internal artifact into a delivery claim before checking
-all job results and hashes. Windows 11 Start/Search pixels remain NOT_TESTED.
-Privacy decision: Unknown input scope remains NO_LEARN and NO_TRANSLATE.
+Product correction scripts/apply-installer-runtime-v5.mjs imports only the actual
+running PowerShell's own system modules by absolute PSHOME paths. It does not
+change global/user module paths, policy, identity, permissions or integrity gates.
+The corrected EXE with original inherited PS7 environment passed run47519196671:
+exit0, exact 37 installed payload hashes, unchanged TIP, original cold and all four UI.
+
+Freeze this complete source and rerun all gates from one source. The final native
+job must execute the actual new setup EXE, not an extracted-script fallback, and
+check every installed file hash before three original fresh-input rounds and four
+candidate routes. No diagnostic observation/transcripts belong in the product.
+
+Ranking source remains 10c5031b: ng351/那个first/年糕56 confirmed by run47515257078;
+real Rust/C ABI/learning/privacy/cold regressions retained. Unknown stays NO_LEARN.
+Do not merge main, publish a Release, auto-install the user machine or claim live
+Windows11 Start/Search pixels were verified.
