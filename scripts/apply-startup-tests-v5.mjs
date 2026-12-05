@@ -8,6 +8,9 @@ import { edit } from './preview-edit.mjs';
 
 edit('windows/tests/keyboard_startup_com_test.cpp', (s) => {
   s.replace(
+    '    unsigned lastKeyGate_ = ~0u;\n',
+    '    unsigned lastKeyGate_ = ~0u;\n    HRESULT lastContextStatusResult_ = E_UNEXPECTED;\n    DWORD lastContextStatusFlags_ = ~0u;\n');
+  s.replace(
     '    FakeContext(Hooks &h, FakeCompartment *d, FakeCompartment *e) : hooks_(h), disabled_(d), empty_(e) {}\n',
     `    FakeContext(Hooks &h, FakeCompartment *d, FakeCompartment *e) : hooks_(h), disabled_(d), empty_(e) {}
     TF_STATUS status{};
