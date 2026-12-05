@@ -46,7 +46,7 @@ int main() {
     const auto dir = std::filesystem::temp_directory_path() / ("wowtype-cold-composer-fifo-" + std::to_string(id));
     std::filesystem::create_directories(dir);
     const auto path = dir / "lexicon.tsv";
-    { std::ofstream out(path, std::ios::binary); out << "nihao\t你好\t50000\nni\t你\t40000\nhao\t好\t40000\n"; }
+    { std::ofstream out(path, std::ios::binary); out << "nihao\t你好\t50000\nni\t你\t40000\nhao\t好\t40000\nkaixin\t开心\t30000\n"; }
     auto *engine = wowtype_engine_new(path.string().c_str(), nullptr);
     if (!engine) { std::puts("SETUP_FAILURE engine"); return 2; }
 
@@ -145,6 +145,17 @@ int main() {
         check(composer.handle(KeyInput::character(' ')) && composer.openPanel() == Composer::Panel::Menu &&
                   !composer.hasDeferredEngineInput() && client.committed.empty(),
               "COLD_V_SPACE_TOOLBAR_REMAINS_A_BUILTIN_ACTION");
+    }
+
+    {
+        Client client;
+        Composer composer(nullptr, &client);
+        type(composer, "v1+1");
+        const auto candidates = composer.allCandidates();
+        check(!candidates.empty(), "BUILTIN_NO_ENGINE_CALCULATOR_CANDIDATE_EXISTS");
+        check(!candidates.empty() && composer.handle(KeyInput::character(' ')) &&
+                  !composer.hasDeferredEngineInput() && client.committed == candidates.front(),
+              "BUILTIN_NO_ENGINE_CANDIDATE_NOT_DEFERRED");
     }
 
     {

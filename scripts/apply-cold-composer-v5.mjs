@@ -22,7 +22,7 @@ const mode = args[0] || '--all';
 function validateFixture() {
   if (!existsSync(fixture)) throw new Error(`Missing standalone regression fixture: ${fixture}`);
   const text = readFileSync(fixture, 'utf8');
-  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_PRESERVED_AS_LITERAL_WHEN_IDLE', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY']) {
+  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_PRESERVED_AS_LITERAL_WHEN_IDLE', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY', 'BUILTIN_NO_ENGINE_CANDIDATE_NOT_DEFERRED']) {
     if (!text.includes(marker)) throw new Error(`Missing regression case ${marker} in ${fixture}`);
   }
   console.log(`${fixture}: required Composer/Session regression cases present (not executed)`);
@@ -197,6 +197,46 @@ void Composer::apply(const Config &config) {`);
               'void Composer::openTool(Panel panel) {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
     s.replace('void Composer::closeTool() {\n    updateInputHints();',
               'void Composer::closeTool() {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
+  });
+
+  // Keep the existing privacy regression aligned with the deferred local Space.
+  edit('windows/tests/composer_test.cpp', s => {
+    s.replace(`        FakeClient cold;
+        cold.fieldHints = privateHints;
+        cold.translationAllowed = false;
+        Composer coldComposer(nullptr, &cold);
+        int coldStats = 0;
+        coldComposer.onCommitStats = [&](const std::string &, const std::string &, const std::string &, int) { ++coldStats; };
+        type(coldComposer, "nihao ");
+        check(cold.committed == "nihao" && !coldComposer.isComposing() && coldStats == 0,
+              "v5 privacy: unknown scope can commit cold local input without statistics");
+        cold.fieldHints = 0;
+        cold.translationAllowed = true;
+        coldComposer.setEngine(engine);
+        type(coldComposer, "nihao ");
+        check(cold.committed == "nihao你好" && coldStats == 1,
+              "v5 privacy: cold unknown commit does not poison later known input");`, `        FakeClient cold;
+        cold.fieldHints = privateHints;
+        cold.translationAllowed = false;
+        Composer coldComposer(nullptr, &cold);
+        int coldStats = 0, coldLearned = 0;
+        coldComposer.onCommitStats = [&](const std::string &, const std::string &, const std::string &, int) { ++coldStats; };
+        coldComposer.onCommit = [&](const std::string &) { ++coldLearned; };
+        type(coldComposer, "nihao ");
+        check(cold.committed.empty() && coldComposer.input() == "nihao" && coldComposer.isComposing() &&
+                  coldComposer.hasDeferredEngineInput() && coldStats == 0,
+              "v5 privacy: unknown scope retains cold local confirmation without statistics");
+        coldComposer.setEngine(engine);
+        check(cold.committed.empty() && coldComposer.hasDeferredEngineInput(),
+              "v5 privacy: engine attach does not consume the unknown-scope confirmation");
+        check(coldComposer.resumeDeferredEngineInput() && cold.committed == "你好" &&
+                  !coldComposer.isComposing() && coldStats == 0 && coldLearned == 0,
+              "v5 privacy: unknown-scope local confirmation stays NO_LEARN and uncounted");
+        cold.fieldHints = 0;
+        cold.translationAllowed = true;
+        type(coldComposer, "kaixin ");
+        check(cold.committed == "你好开心" && coldStats == 1 && coldLearned == 1,
+              "v5 privacy: a fresh known-scope composition recovers learning and statistics");`);
   });
 }
 
