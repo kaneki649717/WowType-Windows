@@ -21,10 +21,12 @@ fn v5_ranking_fuzzy_long_tail_never_becomes_a_fake_exact_personal_pick() {
     assert_eq!(e.personal_pick_count("石林"), 12);
     e.set_fuzzy(true);
     let at = now_ms();
-    let mut from_beam = e.query_plain("silin", true, at).unwrap();
+    let from_beam = e.query_plain("silin", true, at).unwrap();
     assert!(from_beam.iter().any(|c| c.text == "思林"));
     assert!(!from_beam.iter().any(|c| c.text == "石林"), "fixture must force the appended path: {from_beam:?}");
-    e.append_more_candidates("silin", "silin", "silin", true, &mut from_beam).unwrap();
+    // Use the real pipeline to set consumed bytes and call append_more, rather
+    // than inventing candidate metadata in the fixture.
+    let mut from_beam = e.pinyin_candidates("silin", None, true, Some(from_beam), at).unwrap();
     let fuzzy = from_beam.iter().find(|c| c.text == "石林").expect("real fuzzy tail recalled");
     assert!(fuzzy.features.fuzzy, "FuzzyLexicon tail must not be relabeled exact: {fuzzy:?}");
     assert_eq!(fuzzy.features.coverage_score, 1.0);
@@ -38,5 +40,10 @@ fn v5_ranking_fuzzy_long_tail_never_becomes_a_fake_exact_personal_pick() {
     }
     assert_eq!(e.personal_pick_count("思林"), 1);
     assert_eq!(e.input("silin")[0].text, "思林", "12 fuzzy picks cannot override 1 exact pick");
+    e.set_typo_correction(true);
+    let with_typos = e.input("silin"); assert_eq!(with_typos[0].text, "思林");
+    for c in with_typos.iter().filter(|c| c.text == "石林") {
+        assert!(c.features.fuzzy || c.features.typo_count > 0.0, "a corrected reading is never fake exact: {c:?}");
+    }
     e.save_learning().unwrap(); drop(e); std::fs::remove_dir_all(&dir).unwrap();
 }
