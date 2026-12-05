@@ -1,0 +1,169 @@
+name: WowType v4 activation and Search verification
+
+'on':
+  push:
+    branches: [fix/windows-tsf-activation-search-v4]
+    paths:
+      - .github/workflows/wowtype-activation-search-v4.yml
+      - scripts/apply-activation-search-v4.mjs
+      - scripts/prepare-activation-search-v4.sh
+      - windows/src/tsf/keyboard_startup.h
+      - windows/src/tsf/text_service_startup.inc
+      - windows/src/tsf/tsf_status.h
+      - windows/tests/keyboard_startup_test.cpp
+      - windows/tests/host_candidate_list_test.cpp
+      - windows/src/tsf/host_candidate_list.h
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-activation-search-v4
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact source preparation and startup state transitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/apply-activation-search-v4.mjs
+          bash scripts/prepare-activation-search-v4.sh
+          c++ -std=c++17 -Wall -Wextra -Werror windows/tests/keyboard_startup_test.cpp -o "$RUNNER_TEMP/startup-test"
+          "$RUNNER_TEMP/startup-test"
+
+  windows-contracts:
+    needs: preflight
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Preserve source LF endings on the disposable runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Reproduce the original v3 candidate visibility defects
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore/include windows/tests/host_candidate_list_test.cpp /Fe:host-candidates-legacy.exe /link oleaut32.lib
+          if errorlevel 1 exit /b 1
+          host-candidates-legacy.exe --expect-legacy
+          if errorlevel 1 exit /b 1
+      - name: Apply the verified v4 source edits
+        shell: bash
+        run: bash scripts/prepare-activation-search-v4.sh
+      - name: Execute fixed COM and startup tests with the actual Windows SDK
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore/include windows/tests/host_candidate_list_test.cpp /Fe:host-candidates-fixed.exe /link oleaut32.lib
+          if errorlevel 1 exit /b 1
+          host-candidates-fixed.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 windows/tests/keyboard_startup_test.cpp /Fe:keyboard-startup-test.exe
+          if errorlevel 1 exit /b 1
+          keyboard-startup-test.exe
+          if errorlevel 1 exit /b 1
+
+  build:
+    needs: windows-contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare exact tested source
+        shell: bash
+        run: bash scripts/prepare-activation-search-v4.sh
+      - name: Verify bundled dictionary and model data
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A checked=()
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) path=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) path="dist/data/$name" ;;
+              *) printf 'Unexpected manifest entry: %s\n' "$name" >&2; exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$path" && test ! -L "$path" || exit 1
+            [[ -z "${checked[$name]+present}" ]]
+            printf '%s  %s\n' "$digest" "$path" | sha256sum --check --strict
+            checked[$name]=1
+          done < dist/data/DATA-MANIFEST
+          test "${#checked[@]}" -eq 6
+      - name: Compile and run the complete test suite in the pinned image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-v4"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-v4-cross \
+            --file "$GITHUB_WORKSPACE/windows/Dockerfile.cross" "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-v4-cross bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          bash windows/build-docker.sh
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          bash scripts/abi-smoke.sh
+          python3 scripts/test-config-contract.py
+          BUILD
+      - name: Stage and hash the checked installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-v4"
+          source_exe="$work/dist/windows/WowType-0.7.14-windows-x64-setup.exe"
+          test -s "$source_exe" && test ! -L "$source_exe"
+          mkdir "$work/artifact"
+          name="WowType-0.7.14-Activation-Search-v4-${GITHUB_SHA:0:8}-windows-x64-setup.exe"
+          cp -- "$source_exe" "$work/artifact/$name"
+          cd "$work/artifact"
+          sha256sum -- "$name" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          {
+            printf 'Unsigned Windows x64 preview from %s.\n' "$GITHUB_SHA"
+            printf 'Fixes first-input keyboard startup and Search candidate visibility negotiation.\n'
+            printf 'Includes v3 cumulative personal frequency; existing configuration and learning data are retained.\n'
+            printf 'Tests: real Windows SDK COM red/green, startup lifecycle, core, portable TSF, ABI, configuration and PE.\n'
+            printf 'Windows 11 Start/Search and fresh-app interactive behavior still need user confirmation.\n'
+            printf 'Bounded TSF4 diagnostics contain numeric statuses only, never input or candidate text.\n'
+            printf 'After installation, normally close and reopen test apps to unload older DLLs. Do not mix test versions.\n'
+            cat SHA256SUMS
+          } | tee -a "$GITHUB_STEP_SUMMARY" > build-info.txt
+      - name: Upload verified test ZIP
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: wowtype-windows-x64-activation-search-v4
+          path: ${{ runner.temp }}/wowtype-v4/artifact/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
