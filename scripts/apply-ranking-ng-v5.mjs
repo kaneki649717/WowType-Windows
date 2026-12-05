@@ -138,5 +138,14 @@ fn exact_pick_candidate(c: &Candidate) -> bool {`);
     // Preserve the legitimate exact syllable, but rank compatible confirmed
     // prefixes before this early cap, not only after it has lost the pick.
     s.replace('        found.splice(0..0, extra);\n        found.truncate(self.config.max_candidates.max(1));', '        found.splice(0..0, extra);\n        self.promote_personal_frequency(found);\n        found.truncate(self.config.max_candidates.max(1));');
+    // The normal beam deliberately expands only a small pool. These legal
+    // consonant syllables also need their separate abbreviation tail, with the
+    // existing long-tail quota, source metadata, seen set and final cap intact.
+    s.replace('        let words = crate::beam::all_first_words(&graph, lexicon, &self.config.beam, max);', `        let mut words = crate::beam::all_first_words(&graph, lexicon, &self.config.beam, max);
+        if !self.config.shuangpin && self.config.jianpin_fallback && consonant_syllable_ambiguity(normalized) {
+            if let Some(abbreviated) = abbrev_graph(&parsed, full.has_path_without_typo()) {
+                words.extend(crate::beam::all_first_words(&abbreviated, lexicon, &self.config.beam, max));
+            }
+        }`);
   });
 }
