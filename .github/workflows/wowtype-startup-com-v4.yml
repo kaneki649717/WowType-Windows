@@ -1,0 +1,54 @@
+name: WowType v4 keyboard COM reentry verification
+
+'on':
+  push:
+    branches: [fix/windows-tsf-activation-search-v4]
+    paths:
+      - windows/tests/keyboard_startup_com_test.cpp
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-v4-startup-native
+  cancel-in-progress: true
+
+jobs:
+  startup-com:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Preserve LF source on the disposable runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 20
+          persist-credentials: false
+      - name: Verify the product matches the installer build
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=39bba79e2f8b61c1d758470a29481269b3ee2108
+          git cat-file -e "$base^{commit}"
+          git diff --exit-code "$base" HEAD -- core windows/src windows/CMakeLists.txt \
+            windows/build-docker.sh windows/Dockerfile.cross windows/package.sh windows/installer \
+            windows/install.ps1 windows/install_and_verify.ps1 windows/uninstall.ps1 \
+            scripts/apply-activation-search-v4.mjs scripts/apply-tsf-preview.mjs \
+            scripts/apply-search-candidates.mjs scripts/apply-personal-frequency.mjs \
+            scripts/preview-edit.mjs scripts/prepare-activation-search-v4.sh docs/patches dist/data
+          printf 'Product sources exactly match installer build commit %s\n' "$base"
+      - name: Prepare production source with the same checked edits
+        shell: bash
+        run: bash scripts/prepare-activation-search-v4.sh
+      - name: Compile and run the actual startup implementation with fault-injecting COM objects
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore/include windows/tests/keyboard_startup_com_test.cpp /Fe:keyboard-startup-com-test.exe /link oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          keyboard-startup-com-test.exe
+          if errorlevel 1 exit /b 1
