@@ -1,0 +1,88 @@
+name: Installer cache transaction rollback fault injection
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-install-cache-rollback-v5.yml
+      - scripts/test-install-cache-rollback-v5.ps1
+      - scripts/apply-install-cache-v5.mjs
+      - windows/install.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: wowtype-install-cache-rollback-v5
+  cancel-in-progress: true
+
+jobs:
+  rollback-fault-injection:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Keep source line endings stable
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47507259852
+          artifact-ids: 15927543917
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/install-cache-original-payload
+          merge-multiple: true
+      - name: Verify the pinned build artifact and installer baseline before materialization
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedDigest = 'sha256:61631c88ba6f07a41aec28ab94f5de7934e09c90c430db2a4a9d8f4b016d333b'
+          $metadata = Invoke-RestMethod -Method Get -Uri 'https://api.github.com/repos/kaneki649717/WowType-Windows/actions/artifacts/15927543917' -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          if ($metadata.digest -ne $expectedDigest) { throw "Build artifact digest mismatch: $($metadata.digest)" }
+          if ($metadata.workflow_run.id -ne 47507259852 -or $metadata.workflow_run.head_sha -ne '354d5ceb3dc4b80a7da82f8e22ca579a63216a3c') { throw 'Build artifact is not the pinned current-DLL build.' }
+          $root = Join-Path $env:RUNNER_TEMP 'install-cache-original-payload'
+          $baseline = (Get-FileHash -LiteralPath 'windows/install.ps1' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $payloadInstaller = (Get-FileHash -LiteralPath (Join-Path $root 'install.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($payloadInstaller -ne $baseline) { throw 'Build payload installer differs from checked-out pre-cache baseline.' }
+          $dll = (Get-FileHash -LiteralPath (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($dll -ne '5109bf3fa1c56685895c61e2f00ad55019afb3974d558b49c72f99d185258ac0') { throw 'Build payload TIP SHA is not the pinned original binary.' }
+          if (Test-Path -LiteralPath (Join-Path $root 'data\lexicon.tsv.wcache')) { throw 'Expected the original package without a derived cache.' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "INSTALL_CACHE_BASELINE_SHA256=$baseline`n", [Text.UTF8Encoding]::new($false))
+          "ARTIFACT_SHA256=$expectedDigest TIP_SHA256=$dll BASELINE_INSTALL_SHA256=$baseline"
+      - name: Materialize only the official installer cache correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/apply-install-cache-v5.mjs
+          node scripts/apply-install-cache-v5.mjs
+          git diff --cached --check
+          changed="$(git diff --cached --name-only)"
+          test "$changed" = 'windows/install.ps1'
+      - name: Run the official install and injected rollback against disposable paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'install-cache-rollback-evidence'
+          & .\scripts\test-install-cache-rollback-v5.ps1 `
+            -PayloadRoot (Join-Path $env:RUNNER_TEMP 'install-cache-original-payload') `
+            -MaterializedInstaller (Join-Path $PWD 'windows\install.ps1') `
+            -BaselineInstallerSha256 $env:INSTALL_CACHE_BASELINE_SHA256 `
+            -ArtifactZipDigest 'sha256:61631c88ba6f07a41aec28ab94f5de7934e09c90c430db2a4a9d8f4b016d333b' `
+            -EvidencePath $evidence
+          if ($LASTEXITCODE -ne 0) { throw 'Rollback fault injection script failed.' }
+      - name: Upload rollback evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: install-cache-rollback-fault-evidence
+          path: ${{ runner.temp }}/install-cache-rollback-evidence/**
+          if-no-files-found: warn
+          retention-days: 3
