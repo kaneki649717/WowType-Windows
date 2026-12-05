@@ -20,6 +20,7 @@ struct Client final : TextClient {
     void insertText(const std::string &text) override { committed += text; marked.clear(); }
     void setMarkedText(const std::string &text, int) override { marked = text; }
     void showCandidates(const CandidatePage *) override {}
+    uint32_t previousCharacter() override { return 0; }
     uint32_t inputHints() override { return WOWTYPE_KEY_HINT_NO_LEARN | WOWTYPE_KEY_HINT_NO_TRANSLATE; }
     bool allowsTranslation() override { return false; }
 };
