@@ -1,9 +1,9 @@
 // Exact-context Composer-only materializer for the cold-engine deferred input FIFO.
-// Does not edit the TSF host, existing materializers, workflows, or existing tests.
-// Run from the repository root in the cloud workspace:
+// Run after the existing preview and privacy materializers, from the repository root:
 //   node scripts/apply-cold-composer-v5.mjs             (patch + fixture checks)
 //   node scripts/apply-cold-composer-v5.mjs --fixes-only (patch only)
 //   node scripts/apply-cold-composer-v5.mjs --tests-only (fixture checks only; no build)
+// This script does not edit the TSF host, an existing materializer, or a workflow.
 import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { edit } from './preview-edit.mjs';
@@ -22,7 +22,7 @@ const mode = args[0] || '--all';
 function validateFixture() {
   if (!existsSync(fixture)) throw new Error(`Missing standalone regression fixture: ${fixture}`);
   const text = readFileSync(fixture, 'utf8');
-  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_NOT_LOST', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY']) {
+  for (const marker of ['AUTHORIZED_RESUME_IS_ONE_SHOT', 'SECOND_ACCEPTED_SPACE_IS_PRESERVED_AS_LITERAL_WHEN_IDLE', 'FIFO_OVERFLOW_PRESERVES_ALL_KEYS', 'ENTER_FALLBACK_PRESERVES_BOUNDARY']) {
     if (!text.includes(marker)) throw new Error(`Missing regression case ${marker} in ${fixture}`);
   }
   console.log(`${fixture}: required Composer/Session regression cases present (not executed)`);
@@ -36,11 +36,13 @@ function materializeComposer() {
               '    void setEngine(WowtypeEngineHandle *engine);\n    /// Cold Space/FIFO state for the host. setEngine never consumes this work.\n    bool hasDeferredEngineInput() const;\n    /// Replay only after the host has validated its current context and ownership.\n    bool resumeDeferredEngineInput();\n    void apply(const Config &config);');
     s.replace('    void configure();\n    bool handleIdle(const KeyInput &key);',
               '    static constexpr std::size_t deferredEngineInputLimit_ = 64;\n    bool isDeferredBufferKey(const KeyInput &key) const;\n    bool isDeferredCommand(const KeyInput &key) const;\n    bool shouldDeferEngineSpace(const KeyInput &key) const;\n    void clearDeferredEngineInput();\n    void fallbackDeferredEngineInput();\n    void replayDeferredEngineKeys(std::deque<KeyInput> keys, bool literalOnly);\n    void preserveDeferredKey(const KeyInput &key);\n    void configure();\n    bool handleIdle(const KeyInput &key);');
-    s.replace('    bool pairing_ = false;\n};',
-              '    bool pairing_ = false;\n    // The first Space and following plain ASCII letters/Spaces are kept in order.\n    // 64 events matches the core pending-input byte bound (all buffered keys are one-byte ASCII).\n    std::deque<KeyInput> deferredEngineInput_;\n    std::string deferredEngineSnapshot_;\n    Mode deferredEngineMode_ = Mode::Chinese;\n    bool replayingDeferredEngineInput_ = false;\n};');
+    // Apply after the privacy materializer, which already adds effectiveHints_.
+    s.replace('    bool pairing_ = false;\n    uint32_t effectiveHints_ = 0;\n};',
+              '    bool pairing_ = false;\n    uint32_t effectiveHints_ = 0;\n    // The first Space and following plain ASCII letters/Spaces stay ordered.\n    // 64 one-byte events align with the core pending-input bound.\n    std::deque<KeyInput> deferredEngineInput_;\n    std::string deferredEngineSnapshot_;\n    Mode deferredEngineMode_ = Mode::Chinese;\n    bool replayingDeferredEngineInput_ = false;\n};');
   });
 
   edit('windows/src/common/composer.cpp', s => {
+    s.replace('#include <chrono>\n', '#include <chrono>\n#include <utility>\n');
     s.replace('    if (engine_ && isComposing()) {',
               '    if (engine_ && isComposing() && !hasDeferredEngineInput()) {');
     s.replace('void Composer::apply(const Config &config) {', String.raw`bool Composer::hasDeferredEngineInput() const { return !deferredEngineInput_.empty(); }
@@ -73,8 +75,8 @@ void Composer::clearDeferredEngineInput() {
 
 void Composer::preserveDeferredKey(const KeyInput &key) {
     if (const auto ascii = key.ascii()) {
-        // The Session did not claim an already-swallowed key (notably Space at
-        // idle). Use the real Composer insert path so Session context stays coherent.
+        // The Session did not claim an already-swallowed key (notably idle Space).
+        // Use Composer::insert so the real Session remains coherent.
         insert(std::string(1, static_cast<char>(*ascii)));
     }
 }
@@ -136,28 +138,26 @@ void Composer::apply(const Config &config) {`);
         if (key.keysym == keysym::escape && !key.hasShortcutModifier()) {
             // Explicit cancellation intentionally discards the Space intent and its queued suffix.
             clearDeferredEngineInput();
-        } else if (engine_) {
-            // Safety net for real input paths: preserve ordering if the host did
-            // not already explicitly resume after its current-context gate.
-            resumeDeferredEngineInput();
         } else if (isDeferredBufferKey(key) && !isDeferredCommand(key)) {
             if (deferredEngineInput_.size() < deferredEngineInputLimit_) {
                 deferredEngineInput_.push_back(key);
                 return true;
             }
-            // Bounded overflow: drain the whole accepted sequence before this new key.
+            // Bounded overflow: drain the accepted sequence before this new key.
             fallbackDeferredEngineInput();
         } else {
             // Enter, modifiers, mode changes, resets, and non-replayable edits
-            // first resolve the already accepted sequence through the real Session.
+            // resolve accepted input through the real Session before this key.
             fallbackDeferredEngineInput();
         }
     }
     // 先报给会话：按住 Shift 时按了别的键，这一下就不算单按（下面有的键不交给会话）
     observe(key);`);
+    // The preview materializer has already enabled cold preedit without an engine.
     s.replace(`    if (!engine_ && !composing) {
-        // 词库还在后台载入：先什么都不吃，字母原样给应用
-        return false;
+        // The core supports preedit without an engine and keeps it when the engine attaches.
+        // Start only with a normal letter; keep the old passthrough for other idle keys.
+        if (!key.isLetter() || key.hasShortcutModifier() || (key.modifiers & mod::caps)) return false;
     }`, `    if (!engine_ && !composing) {
         // Cold Chinese preedit is local and editable; only ordinary letters start it.
         // Preserve the old passthrough for shortcuts, CapsLock text, and non-letters.
@@ -178,24 +178,25 @@ void Composer::apply(const Config &config) {`);
     return handleComposing(key);`);
     s.replace('bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code, bool repeat) {\n    configure();',
               'bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right, uint32_t code, bool repeat) {\n    fallbackDeferredEngineInput();\n    configure();');
-    s.replace('void Composer::otherModifierChanged() {\n    WowtypeKey raw{};',
-              'void Composer::otherModifierChanged() {\n    fallbackDeferredEngineInput();\n    WowtypeKey raw{};');
+    // Privacy materialization refreshes hints before this observe operation.
+    s.replace('    raw.hints = updateInputHints();\n    followObserved(wowtype_session_key(session_, &raw));',
+              '    raw.hints = updateInputHints();\n    fallbackDeferredEngineInput();\n    followObserved(wowtype_session_key(session_, &raw));');
     s.replace('    if (target == mode()) {\n        return;\n    }\n    const int raw =',
               '    if (target == mode()) {\n        return;\n    }\n    fallbackDeferredEngineInput();\n    const int raw =');
-    s.replace('void Composer::commitComposition() {\n    closeTool();',
-              'void Composer::commitComposition() {\n    fallbackDeferredEngineInput();\n    closeTool();');
-    s.replace('void Composer::cancel() {\n    closeTool();',
-              'void Composer::cancel() {\n    clearDeferredEngineInput();\n    closeTool();');
-    s.replace('void Composer::select(int index) {\n    if (index < 0) {\n        return;\n    }\n    const WowtypeFrame *frame =',
-              'void Composer::select(int index) {\n    if (index < 0) {\n        return;\n    }\n    fallbackDeferredEngineInput();\n    const WowtypeFrame *frame =');
-    s.replace('void Composer::insert(const std::string &text) {\n    if (text.empty()) {\n        return;\n    }\n    applyFrame',
-              'void Composer::insert(const std::string &text) {\n    if (text.empty()) {\n        return;\n    }\n    fallbackDeferredEngineInput();\n    applyFrame');
-    s.replace('void Composer::toggleEmojiPanel() { applyFrame(wowtype_session_toggle_emoji_panel(session_)); }',
-              'void Composer::toggleEmojiPanel() {\n    fallbackDeferredEngineInput();\n    applyFrame(wowtype_session_toggle_emoji_panel(session_));\n}');
-    s.replace('void Composer::openTool(Panel panel) {\n    int raw =',
-              'void Composer::openTool(Panel panel) {\n    fallbackDeferredEngineInput();\n    int raw =');
-    s.replace('void Composer::closeTool() {\n    if (openPanel() == Panel::None) {',
-              'void Composer::closeTool() {\n    fallbackDeferredEngineInput();\n    if (openPanel() == Panel::None) {');
+    s.replace('void Composer::commitComposition() {\n    updateInputHints();\n    closeTool();',
+              'void Composer::commitComposition() {\n    updateInputHints();\n    fallbackDeferredEngineInput();\n    closeTool();');
+    s.replace('void Composer::cancel() {\n    updateInputHints();\n    closeTool();',
+              'void Composer::cancel() {\n    updateInputHints();\n    clearDeferredEngineInput();\n    closeTool();');
+    s.replace('    if (index < 0) {\n        return;\n    }\n    const WowtypeFrame *frame = wowtype_session_select',
+              '    if (index < 0) {\n        return;\n    }\n    fallbackDeferredEngineInput();\n    const WowtypeFrame *frame = wowtype_session_select');
+    s.replace('    updateInputHints();\n    applyFrame(wowtype_session_commit_text',
+              '    fallbackDeferredEngineInput();\n    updateInputHints();\n    applyFrame(wowtype_session_commit_text');
+    s.replace('void Composer::toggleEmojiPanel() {\n    updateInputHints();',
+              'void Composer::toggleEmojiPanel() {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
+    s.replace('void Composer::openTool(Panel panel) {\n    updateInputHints();',
+              'void Composer::openTool(Panel panel) {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
+    s.replace('void Composer::closeTool() {\n    updateInputHints();',
+              'void Composer::closeTool() {\n    fallbackDeferredEngineInput();\n    updateInputHints();');
   });
 }
 
