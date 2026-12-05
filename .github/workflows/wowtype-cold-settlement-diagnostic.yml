@@ -1,0 +1,100 @@
+name: WowType post-failure settlement observation - not acceptance
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-cold-settlement-diagnostic.yml
+      - scripts/apply-cold-settlement-probe.mjs
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: wowtype-cold-settlement-diagnostic
+  cancel-in-progress: true
+jobs:
+  observe-exact-existing-payload:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Keep exact test-source LF
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47504288781
+          artifact-ids: 15926248981
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/settlement-payload
+          merge-multiple: true
+      - name: Verify exact existing payload and install only on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'settlement-payload'
+          foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed payload checksum row' }
+            $hash = $Matches[1]
+            $file = Join-Path $root $Matches[2]
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $hash) { throw 'Payload checksum mismatch' }
+          }
+          $expectedDll = '22f1419e26ac221bec8affde1355f195efbe02ae5edc8ec9e5daba13a35b0757'
+          if ((Get-FileHash -LiteralPath (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash -ine $expectedDll) { throw 'Not the exact failed native-acceptance DLL' }
+          $data = Join-Path $env:RUNNER_TEMP 'settlement-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n", [Text.UTF8Encoding]::new($false))
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content -LiteralPath (Join-Path $data 'wowtype.conf') -Encoding utf8
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File (Join-Path $root 'install.ps1') -Target (Join-Path $env:ProgramFiles 'WowType') 2>&1 | Tee-Object "$env:RUNNER_TEMP\settlement-install.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Official install failed; stop without bypass' }
+          if ((Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256).Hash -ine $expectedDll) { throw 'Installed DLL differs' }
+      - name: Materialize test-only after-failure observation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/apply-cold-settlement-probe.mjs
+          node scripts/apply-cold-settlement-probe.mjs
+          git diff --cached --check
+          git diff --cached -- windows/tests/tsf_cold_start_probe.cpp
+          sha256sum windows/tests/tsf_cold_start_probe.cpp
+      - name: Compile diagnostic test, without any product rebuild
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-settlement-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+      - name: Preserve original cold failure even if later text arrives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & .\tsf-cold-settlement-probe.exe 2>&1 | Tee-Object "$env:RUNNER_TEMP\settlement-probe.txt"
+          $code = $LASTEXITCODE
+          "original_probe_exit=$code diagnostic_only=1 late_observation_cannot_override_original_cold=1" | Tee-Object "$env:RUNNER_TEMP\settlement-result.txt"
+          if ($code -ne 0) { throw 'Original cold result remains failed/blocked; this diagnostic is not acceptance' }
+          exit 0
+      - name: Capture only fixed numeric status and readiness lines
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log'
+          if (Test-Path $log) {
+            Get-Content $log | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] (TSF4 event=\d+ hr=-?\d+ flags=\d+|词库载入好了)$' } | Tee-Object "$env:RUNNER_TEMP\settlement-status.txt"
+          }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: post-failure-settlement-evidence-not-acceptance
+          path: |
+            ${{ runner.temp }}/settlement-probe.txt
+            ${{ runner.temp }}/settlement-result.txt
+            ${{ runner.temp }}/settlement-status.txt
+            ${{ runner.temp }}/settlement-install.txt
+          if-no-files-found: warn
+          retention-days: 3
