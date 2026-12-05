@@ -1,0 +1,84 @@
+name: WowType actual Windows cold-start investigation
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-cold-start-investigation.yml
+      - windows/tests/tsf_cold_start_probe.cpp
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: wowtype-cold-start-investigation
+  cancel-in-progress: true
+
+jobs:
+  native-reproduction:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download the exact installed v4 test package
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47475083463
+          artifact-ids: 15913269049
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v4-package
+          merge-multiple: true
+      - name: Install the checked v4 only in this disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'v4-package\WowType-0.7.14-Activation-Search-v4-39bba79e-windows-x64-setup.exe'
+          $expected = '0cee70fe72467bc33cfeb1743b772d56373dfed9981f715e1c5e07e2c19fe5e8'
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected installer bytes' }
+          $data = Join-Path $env:RUNNER_TEMP 'cold-start-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          "WOWTYPE_DATA_DIR=$data" >> $env:GITHUB_ENV
+          @('[Behavior]', 'InitialMode=Chinese', 'WindowMode=Same', 'CheckUpdate=False', 'TypingStats=False', 'DeveloperMode=False', 'Translate=False', 'Voice=False') | Set-Content -LiteralPath (Join-Path $data 'wowtype.conf') -Encoding utf8
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          $dll = Join-Path $env:ProgramFiles 'WowType\wowtype.dll'
+          if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ine '00c2eb5aca0ad430daa4fa5c6d33553fc136f4aa72e1534d428d049afd4e0530') { throw 'Installed DLL differs from user v4 evidence' }
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | Format-List
+      - name: Compile the real cold-start probe
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+      - name: Probe a fresh process with no input-method warmup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\tsf-cold-start-probe.exe 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\cold-start-probe.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Probe reports a reproduced defect or blocked environment: $LASTEXITCODE. See the structured probe output; do not treat this as a green integration test." }
+      - name: Preserve status-only evidence even on failure
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log'
+          if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] TSF4 event=\d+ hr=-?\d+ flags=\d+$' } | Set-Content "$env:RUNNER_TEMP\tsf-status-only.txt"
+          }
+      - name: Upload diagnostic results, not a new installer
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: wowtype-cold-start-investigation
+          path: |
+            ${{ runner.temp }}/cold-start-probe.txt
+            ${{ runner.temp }}/tsf-status-only.txt
+          if-no-files-found: warn
+          retention-days: 3
