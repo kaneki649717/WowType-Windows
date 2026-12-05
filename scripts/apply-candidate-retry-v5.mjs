@@ -96,13 +96,13 @@ if (!testsOnly) {
     const auto notifyHost = [&](const ComPtr<HostCandidateList> &element,
                                 const ComPtr<ITfUIElementMgr> &manager, DWORD id, unsigned eventFlags) {
         if (!hostCandidateNotifyPending_ || !current()) return;
-        const uint64_t serial = hostCandidateNotifySerial_;
+        const uint64_t serial = hostCandidateNotifySerial_, session = focusSession_;
         const CandidatePage sentPage = *page_;
         const HRESULT updated = manager->UpdateUIElement(id);
         if (eventFlags == 1u || FAILED(updated)) tsfStatus(TsfStatus::CandidateUpdate, updated, eventFlags);
         // COM may reenter, end/recreate this element, change focus or publish a
         // newer page. Never acknowledge (or resurrect debt for) another call.
-        if (!current() || hostCandidates_.Get() != element.Get() ||
+        if (!current() || focusSession_ != session || hostCandidates_.Get() != element.Get() ||
             hostCandidateManager_.Get() != manager.Get() || hostCandidateId_ != id ||
             hostCandidateEpoch_ != epoch || hostCandidateFocus_ != focus ||
             hostCandidateContext_.Get() != context.Get() || hostCandidateRevision_ != revision ||
