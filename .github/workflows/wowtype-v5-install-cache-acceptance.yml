@@ -27,12 +27,12 @@ jobs:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           repository: kaneki649717/WowType-Windows
-          run-id: 47504288781
-          artifact-ids: 15926248981
+          run-id: 47507259852
+          artifact-ids: 15927543917
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cache-installer-payload
           merge-multiple: true
-      - name: Verify unchanged binaries and every original packaged file
+      - name: Verify latest AddRef-fenced binaries and every original packaged file
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -42,7 +42,7 @@ jobs:
             $hash = $Matches[1]
             if ((Get-FileHash -LiteralPath (Join-Path $root $Matches[2]) -Algorithm SHA256).Hash -ine $hash) { throw 'Original payload differs' }
           }
-          if ((Get-FileHash (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash -ine '22f1419e26ac221bec8affde1355f195efbe02ae5edc8ec9e5daba13a35b0757') { throw 'Not the original failed-cold TIP binary' }
+          if ((Get-FileHash (Join-Path $root 'wowtype.dll') -Algorithm SHA256).Hash -ine '5109bf3fa1c56685895c61e2f00ad55019afb3974d558b49c72f99d185258ac0') { throw 'Not the exact AddRef-fenced TIP binary from source 354d5ceb' }
           if (Test-Path (Join-Path $root 'data\lexicon.tsv.wcache')) { throw 'Experiment requires no pre-existing packaged index' }
           $sourceHash = (Get-FileHash windows/install.ps1 -Algorithm SHA256).Hash
           if ((Get-FileHash (Join-Path $root 'install.ps1') -Algorithm SHA256).Hash -ine $sourceHash) { throw 'Installer baseline differs from source' }
