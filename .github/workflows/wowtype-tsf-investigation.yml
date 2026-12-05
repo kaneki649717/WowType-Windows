@@ -1,0 +1,153 @@
+name: WowType TSF control-flow investigation (not a fix)
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-tsf-investigation.yml
+      - scripts/apply-tsf-investigation.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-tsf-control-flow-investigation
+  cancel-in-progress: true
+
+jobs:
+  observe-build:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize exact v4 and add observations only
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == 'refs/heads/fix/windows-tsf-root-cause-v5' ]]
+          test -z "$(git status --porcelain)"
+          for patch in docs/patches/wowtype-0714-tsf-focus-reentry.patch docs/patches/wowtype-0714-search-candidate-layout.patch; do
+            git apply --index --whitespace=error-all "$patch"
+          done
+          test "$(git hash-object windows/src/tsf/text_service.cpp)" = 17fba8da22e01a635d322fd6efaceb44e70a4c39
+          node scripts/apply-tsf-preview.mjs
+          node scripts/apply-personal-frequency.mjs
+          node scripts/apply-search-candidates.mjs
+          node scripts/apply-activation-search-v4.mjs
+          node --check scripts/apply-tsf-investigation.mjs
+          node scripts/apply-tsf-investigation.mjs
+          git diff --cached --check
+          git diff --cached --stat
+      - name: Verify bundled data
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) file=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) file="dist/data/$name" ;;
+              *) exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$file" && test ! -L "$file"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+            count=$((count+1))
+          done < dist/data/DATA-MANIFEST
+          test "$count" -eq 6
+      - name: Build unchanged behavior with numeric instrumentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wowtype-observe"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-observe-cross --file windows/Dockerfile.cross "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-observe-cross bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          bash windows/build-docker.sh
+          BUILD
+          printf 'Diagnostic-only instrumented v4; NOT A FIX. Source: %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Stage internal diagnostic payload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: internal-tsf-investigation-payload
+          path: ${{ runner.temp }}/wowtype-observe/dist/windows/WowType-0.7.14-windows-x64/
+          if-no-files-found: error
+          retention-days: 1
+
+  observe-native:
+    needs: observe-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: internal-tsf-investigation-payload
+          path: ${{ runner.temp }}/observe-payload
+      - name: Install only in disposable runner with original checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'observe-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          "WOWTYPE_DATA_DIR=$data" >> $env:GITHUB_ENV
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$env:RUNNER_TEMP\observe-payload\install.ps1" -Target "$env:ProgramFiles\WowType" 2>&1 | Tee-Object "$env:RUNNER_TEMP\observe-install.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Official installer failed; stop without bypass' }
+          Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | Format-List
+      - name: Compile real Windows native probe
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+      - name: Record cold behavior and scope API diagnostics separately
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\tsf-cold-start-probe.exe 2>&1 | Tee-Object "$env:RUNNER_TEMP\observe-cold.txt"
+          $cold = $LASTEXITCODE
+          & .\tsf-cold-start-probe.exe --api-probe 2>&1 | Tee-Object "$env:RUNNER_TEMP\observe-api.txt"
+          $api = $LASTEXITCODE
+          "cold_exit=$cold api_exit=$api" | Tee-Object "$env:RUNNER_TEMP\observe-results.txt"
+          if ($cold -ne 0 -or $api -ne 0) { throw 'Diagnostic probe reported failure or environment blocker. See exact results.' }
+      - name: Preserve only numeric product status
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log'
+          if (Test-Path $log) {
+            Get-Content $log | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] (TSF4 event=\d+ hr=-?\d+ flags=\d+|TSF5 probe=\d+ stage=\d+ hr=-?\d+ detail=-?\d+ flags=\d+ tid=\d+ epoch=\d+)$' } | Tee-Object "$env:RUNNER_TEMP\observe-status.txt"
+          }
+      - name: Retain diagnostic evidence only
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: tsf-control-flow-evidence
+          path: |
+            ${{ runner.temp }}/observe-install.txt
+            ${{ runner.temp }}/observe-cold.txt
+            ${{ runner.temp }}/observe-api.txt
+            ${{ runner.temp }}/observe-results.txt
+            ${{ runner.temp }}/observe-status.txt
+          if-no-files-found: warn
+          retention-days: 3
