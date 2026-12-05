@@ -44,14 +44,14 @@ function Set-InstallChecksum([string]$Root, [string]$Digest) {
     $manifest = Join-Path $Root 'SHA256SUMS'
     $state = Get-Utf8State $manifest
     $parts = [regex]::Split($state.Text, '(\r\n|\n|\r)')
-    $matches = 0
+    $rowCount = 0
     for ($i = 0; $i -lt $parts.Length; $i += 2) {
         if ($parts[$i] -match '^([a-fA-F0-9]{64})  install\.ps1$') {
             $parts[$i] = $Digest.ToLowerInvariant() + '  install.ps1'
-            $matches++
+            $rowCount++
         }
     }
-    if ($matches -ne 1) { throw "Expected exactly one install.ps1 checksum row; found $matches." }
+    if ($rowCount -ne 1) { throw "Expected exactly one install.ps1 checksum row; found $rowCount." }
     Set-Utf8State $manifest ($parts -join '') $state.Bom
 }
 function Get-PayloadMap([string]$Root) {
