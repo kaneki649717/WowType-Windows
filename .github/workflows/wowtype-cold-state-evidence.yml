@@ -1,0 +1,125 @@
+name: WowType cold-state evidence only - not a fix
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-cold-state-evidence.yml
+      - scripts/apply-cold-state-diagnostic-v5.mjs
+
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-cold-state-evidence
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize the same v5 plus bounded numeric observation only
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node --check scripts/apply-cold-state-diagnostic-v5.mjs
+          node scripts/apply-cold-state-diagnostic-v5.mjs
+          git diff --cached --check
+          git diff --cached --binary | sha256sum
+      - name: Build isolated diagnostic DLL in cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/cold-state"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          docker build --progress=plain --tag wowtype-cold-state --file windows/Dockerfile.cross "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-cold-state bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          bash windows/build-docker.sh 2>&1 | tee /workspace/build-logs/build.log
+          BUILD
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: internal-diagnostic-only-cold-state-payload
+          path: ${{ runner.temp }}/cold-state/dist/windows/WowType-0.7.14-windows-x64/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cold-state-build-logs
+          path: ${{ runner.temp }}/cold-state/logs/
+          retention-days: 3
+  observe:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: internal-diagnostic-only-cold-state-payload
+          path: ${{ runner.temp }}/cold-state-payload
+      - name: Install only on this disposable test runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'cold-state-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n")
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$env:RUNNER_TEMP\cold-state-payload\install.ps1" -Target "$env:ProgramFiles\WowType"
+          if ($LASTEXITCODE -ne 0) { throw 'Official install failed; stop without bypass' }
+          Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+      - name: Compile original non-warming cold probe
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+      - name: Keep cold failure red even if ready comparison passes
+        shell: pwsh
+        run: |
+          & .\tsf-cold-start-probe.exe --selftest-ready-matcher
+          if ($LASTEXITCODE -ne 0) { throw 'Matcher selftest failed' }
+          & .\tsf-cold-start-probe.exe --with-engine-wait 2>&1 | Tee-Object "$env:RUNNER_TEMP\cold-state-probe.txt"
+          $code = $LASTEXITCODE
+          "diagnostic_exit=$code instrumentation_may_perturb_timing=1 not_a_fix=1" | Tee-Object "$env:RUNNER_TEMP\cold-state-result.txt"
+          if ($code -ne 0) { throw 'Original cold failure remains; diagnostic build is not a fix' }
+      - name: Capture bounded numeric states and fixed ready marker only
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log'
+          if (Test-Path $log) {
+            Get-Content $log | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] (TSF5 cold seq=\d+ before=\d+ after=\d+ handled=[01]|TSF4 event=\d+ hr=-?\d+ flags=\d+|词库载入好了)$' } | Tee-Object "$env:RUNNER_TEMP\cold-state-status.txt"
+          }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cold-state-numeric-evidence
+          path: |
+            ${{ runner.temp }}/cold-state-probe.txt
+            ${{ runner.temp }}/cold-state-result.txt
+            ${{ runner.temp }}/cold-state-status.txt
+          retention-days: 3
