@@ -1,13 +1,13 @@
 // Product installer correction, not an acceptance-probe warmup.
-// Run after ordinary v5 preparation, or alone against the unchanged installer.
-// Prepare the immutable installed lexicon index before registering the TIP.
+// Prepare only verified bundled data in staging, BEFORE touching the target.
+// Then include the derived cache in the existing per-file rollback transaction.
 import { edit } from './preview-edit.mjs';
 edit('windows/install.ps1', s => {
   s.replace("function Invoke-Regsvr32([string[]]$Arguments) { Invoke-Checked (Join-Path $env:SystemRoot 'System32\\regsvr32.exe') $Arguments }", `function Initialize-BundledLexiconCache([string]$Directory, [string[]]$Payload) {
-    # Only execute files already verified and installed by Get-Payload.
+    # Only execute files already verified by Get-Payload in our own staging tree.
     if ($Payload -notcontains 'tools\\wowtype-check.exe' -or $Payload -notcontains 'tools\\wowtype_core.dll') {
         Write-Warning 'Bundled cache preparation unavailable: packaged core/check tool missing.'
-        return
+        return $false
     }
     $directory = Assert-SafeTarget $Directory
     $check = Join-Path $directory 'tools\\wowtype-check.exe'
@@ -41,8 +41,11 @@ edit('windows/install.ps1', s => {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(30000)) {
-            # Only this function's own child, never another application/TIP.
-            try { $process.Kill(); [void]$process.WaitForExit(5000) } catch {}
+            # Only our own child. Target files/registration are still untouched.
+            try {
+                $process.Kill()
+                if (-not $process.WaitForExit(5000)) { Write-Warning 'Cache child still running; preserve staging for manual cleanup.' }
+            } catch { Write-Warning 'Cache child termination failed; target was not changed. Staging may need manual cleanup.' }
             throw 'Bundled cache preparation exceeded 30 seconds.'
         }
         $process.WaitForExit()
@@ -51,18 +54,21 @@ edit('windows/install.ps1', s => {
         if ($process.ExitCode -ne 0) { throw ('Bundled cache process failed: exit ' + $process.ExitCode) }
         if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { throw 'Shared bundled cache was not created.' }
         [void](Assert-SafeTarget $cache)
-        Write-Host ('BUNDLED_LEXICON_CACHE_PREPARED elapsed-ms=' + $elapsed.ElapsedMilliseconds + ' user-dictionary=NOT_READ tsf-activation=NONE')
+        Write-Host ('BUNDLED_LEXICON_CACHE_PREPARED elapsed-ms=' + $elapsed.ElapsedMilliseconds + ' user-dictionary=NOT_READ tsf-activation=NONE target-not-yet-changed=1')
+        return $true
     } finally {
         $elapsed.Stop()
         $process.Dispose()
     }
 }
 function Invoke-Regsvr32([string[]]$Arguments) { Invoke-Checked (Join-Path $env:SystemRoot 'System32\\regsvr32.exe') $Arguments }`);
-  s.replace(`            $dll = Join-Path $Target 'wowtype.dll'
-            $settings = Join-Path $Target 'wowtype-settings.exe'
-            $registrationAttempted = $true`, `            $dll = Join-Path $Target 'wowtype.dll'
-            $settings = Join-Path $Target 'wowtype-settings.exe'
-            Initialize-BundledLexiconCache $Target $payload
-            $registrationAttempted = $true`);
+  s.replace(`        [void](Get-Payload $stage)
+        $conf = Join-Path $env:LOCALAPPDATA 'WowType\\wowtype.conf'`, `        [void](Get-Payload $stage)
+        # A generated index is not a distributed manifest input. Track its move,
+        # previous version and rollback with the existing file transaction.
+        if (Initialize-BundledLexiconCache $stage $payload) {
+            $payload += 'data\\lexicon.tsv.wcache'
+        }
+        $conf = Join-Path $env:LOCALAPPDATA 'WowType\\wowtype.conf'`);
 });
-console.log('Installer cache materialized: installed bundled data only; no input/profile prewarming.');
+console.log('Installer cache materialized: verified staging only; transactional target move; no input/profile prewarming.');
