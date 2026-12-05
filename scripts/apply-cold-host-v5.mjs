@@ -69,7 +69,8 @@ edit('windows/src/tsf/text_service_preview.inc', s => {
         flush(context.Get());
     }
     stopWatchingEngine();
-}`, `// No COM between the last ownership result and the caller's core action.
+}`, `// Every caller must recheck pure identity after return: local COM Release
+// calls may reenter even after the final GetForeground result was obtained.
 bool TextService::coldEngineInputCurrent(const FocusReadIdentity &read, uint64_t keyboardFocus,
                                          ITfContext *context) {
     const auto thread = threadMgr_;
@@ -131,7 +132,7 @@ bool TextService::coldEngineInputCurrent(const FocusReadIdentity &read, uint64_t
 bool TextService::deferredEngineIdentityCurrent(ITfContext *context) const {
     const auto &batch = applyingColdInput_;
     if (!batch) return true;
-    return !batch->cancelled && batch->hostFocus && activated_ && threadFocused_ && composer_ &&
+    return !batch->cancelled && batch->hostFocus && activated_ && threadFocused_ && keySinkAdvised_ && composer_ &&
            batch->context.Get() == context && batch->coldFocus.Get() == focusContext_.Get() &&
            batch->hostFocus->epoch == activationEpoch_ && batch->hostFocus->generation == focusGeneration_ &&
            batch->hostFocus->session == focusSession_ && batch->coldKeyboardFocus == keyboardFocusGeneration_;
@@ -141,6 +142,9 @@ bool TextService::deferredEngineWriteCurrent(TfEditCookie ec, ITfContext *contex
     const auto batch = applyingColdInput_;
     if (!batch) return true; // No changes to existing non-deferred write semantics.
     if (!deferredEngineIdentityCurrent(context)) return false;
+    const auto *composer = composer_.get();
+    const auto *thread = threadMgr_.Get();
+    const auto client = clientId_;
     // Re-check application scope INSIDE the actual edit session. No nested edit
     // session, no neighboring text, and no failed VT_EMPTY promoted to Known.
     TF_SELECTION selection{};
@@ -152,8 +156,12 @@ bool TextService::deferredEngineWriteCurrent(TfEditCookie ec, ITfContext *contex
     Surroundings found;
     readInputScope(ec, context, range.Get(), found);
     if (found.password || !deferredEngineIdentityCurrent(context)) return false;
+    // Release the selection before the final ownership probe, not after it.
+    range.Reset();
+    if (!deferredEngineIdentityCurrent(context)) return false;
     // Unknown still allows only local composition, with sticky privacy hints.
-    return coldEngineInputCurrent(*batch->hostFocus, batch->coldKeyboardFocus, context) &&
+    const bool allowed = coldEngineInputCurrent(*batch->hostFocus, batch->coldKeyboardFocus, context);
+    return allowed && client == clientId_ && thread == threadMgr_.Get() && composer == composer_.get() &&
            deferredEngineIdentityCurrent(context);
 }
 
@@ -162,9 +170,13 @@ void TextService::pollColdEngine() {
     const auto read = engineReadyIdentity_;
     const auto keyboardFocus = engineReadyKeyboardFocus_;
     const auto *composer = composer_.get();
+    const auto *thread = threadMgr_.Get();
+    const auto *focus = focusContext_.Get();
+    const auto client = clientId_;
     const auto current = [&] {
         return engineReadyDeadline_ && serial == engineReadySerial_ && composer && composer_.get() == composer &&
-               activated_ && threadFocused_ && read.epoch == activationEpoch_ &&
+               thread == threadMgr_.Get() && focus == focusContext_.Get() && client == clientId_ &&
+               activated_ && threadFocused_ && keySinkAdvised_ && read.epoch == activationEpoch_ &&
                read.generation == focusGeneration_ && read.session == focusSession_ &&
                keyboardFocus == keyboardFocusGeneration_;
     };
@@ -217,7 +229,7 @@ edit('windows/src/tsf/text_service.cpp', s => {
         std::shared_ptr<EditBatch> previous;
         ~RestoreCold() { target = std::move(previous); }
     } restoreCold{applyingColdInput_, std::move(previousCold)};
-    if (!deferredEngineWriteCurrent(ec, context)) return S_OK;`);
+    if (!deferredEngineWriteCurrent(ec, context) || !deferredEngineIdentityCurrent(context)) return S_OK;`);
 });
 
 // Retain exact staged-source checks while limiting guards to native write
@@ -236,7 +248,7 @@ function scoped(start, end, changes) {
   }
   edit(path, s => s.replace(old, next));
 }
-const guard = 'if (!deferredEngineWriteCurrent(ec, context)) return E_ABORT;';
+const guard = 'if (!deferredEngineWriteCurrent(ec, context) || !deferredEngineIdentityCurrent(context)) return E_ABORT;';
 scoped('HRESULT TextService::startComposition(', '\nHRESULT TextService::commitText(', [
   ['    hr = contextComposition->StartComposition(', '    ' + guard + '\n    hr = contextComposition->StartComposition('],
   ['    composition_ = composition;', '    if (!deferredEngineIdentityCurrent(context)) return E_ABORT;\n    composition_ = composition;'],
@@ -247,11 +259,11 @@ scoped('HRESULT TextService::commitText(', '\nHRESULT TextService::setCompositio
   ['        return FAILED(hr) ? hr : setSelection(ec, context, range.Get());', '        if (FAILED(hr)) return hr;\n        ' + guard + '\n        return setSelection(ec, context, range.Get());'],
   ['    hr = range->SetText(ec, 0, text.c_str(),', '    ' + guard + '\n    hr = range->SetText(ec, 0, text.c_str(),'],
   ['    hr = setSelection(ec, context, range.Get());', '    ' + guard + '\n    hr = setSelection(ec, context, range.Get());'],
-  ['        hr = composition_->EndComposition(ec);', '        ' + guard + '\n        hr = composition_->EndComposition(ec);'],
+  ['        finishingComposition_ = true;', '        ' + guard + '\n        finishingComposition_ = true;'],
 ]);
 scoped('HRESULT TextService::setComposition(', '\nHRESULT TextService::applyCaretMove(', [
   ['        hr = range->SetText(ec, 0, L"", 0);', '        ' + guard + '\n        hr = range->SetText(ec, 0, L"", 0);'],
-  ['            hr = composition_->EndComposition(ec);', '            ' + guard + '\n            hr = composition_->EndComposition(ec);'],
+  ['            finishingComposition_ = true;', '            ' + guard + '\n            finishingComposition_ = true;'],
   ['        hr = range->SetText(ec, TF_ST_CORRECTION,', '        ' + guard + '\n        hr = range->SetText(ec, TF_ST_CORRECTION,'],
   ['    return FAILED(hr) ? hr : setSelection(ec, context, caret.Get());', '    if (FAILED(hr)) return hr;\n    ' + guard + '\n    return setSelection(ec, context, caret.Get());'],
 ]);
@@ -263,7 +275,7 @@ scoped('HRESULT TextService::applyDeletePair(', '\nvoid TextService::setAttribut
   ['    return FAILED(hr) ? hr : setSelection(ec, context, range.Get());', '    if (FAILED(hr)) return hr;\n    ' + guard + '\n    return setSelection(ec, context, range.Get());'],
 ]);
 scoped('void TextService::setAttribute(', '\nvoid TextService::updateWindow(', [
-  ['        const HRESULT hr = property->Clear(ec, range);', '        if (!deferredEngineWriteCurrent(ec, context)) return;\n        const HRESULT hr = property->Clear(ec, range);'],
-  ['    const HRESULT hr = property->SetValue(ec, range, &value);', '    if (!deferredEngineWriteCurrent(ec, context)) return;\n    const HRESULT hr = property->SetValue(ec, range, &value);'],
+  ['        const HRESULT hr = property->Clear(ec, range);', '        if (!deferredEngineWriteCurrent(ec, context) || !deferredEngineIdentityCurrent(context)) return;\n        const HRESULT hr = property->Clear(ec, range);'],
+  ['    const HRESULT hr = property->SetValue(ec, range, &value);', '    if (!deferredEngineWriteCurrent(ec, context) || !deferredEngineIdentityCurrent(context)) return;\n    const HRESULT hr = property->SetValue(ec, range, &value);'],
 ]);
 console.log('Cold host materialization: strict ownership + write-time fences; runtime acceptance still required.');
