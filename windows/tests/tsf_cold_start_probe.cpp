@@ -9,17 +9,24 @@
 // Exit: 0 observations passed; 10 cold failed/control passed; 11 both failed;
 // 12 PROFILE_NOT_INHERITED; 13 control failed; 20 foreground/input BLOCKED;
 // 21 setup/API unavailable; 22 parent activation failed; 23 child timeout;
-// 24 exact own-PID ready marker unseen in 8 seconds (NO input sent);
+// 24 exact own-PID ready marker not observed within the nominal 8-second budget
+//    (INCONCLUSIVE engine state; NO input sent);
 // 25 bounded read-only log observer unavailable (NO wait-child input sent);
 // 26 ready-wait input failed. Original cold exit takes precedence over wait result.
 // The readiness diagnostic is NOT a startup fix and never overwrites cold output.
+// Original cold/recovery children perform NO readiness-log observation. Only a
+// --wait-engine child creates the observer before TSF, with a nominal 8-second
+// observation budget. Synchronous file I/O/message dispatch can exceed it; the
+// parent's 60-second child watchdog is the external timeout (not present when
+// invoking --child directly). A marker first observed after the budget is rejected.
 // Only appended status bytes after a pre-TSF EOF baseline are examined (1 MiB
 // cumulative cap). A streaming matcher accepts ONLY the timestamp + current PID
 // + exact fixed readiness marker; no log line/body is retained or printed.
 // Per-key diagnostics contain ordinal, count, elapsed time, own-edit length and
-// marker-observed states, never key codes or text. Product-internal mode/eaten/
-// composing/pending are intentionally NOT observed: doing so would need product
-// instrumentation or a synthetic TestKeyDown, contaminating the experiment.
+// marker-observed states (-1 unknown in cold/recovery), never key codes or text.
+// Product-internal mode/eaten/composing/pending are intentionally NOT observed:
+// doing so would need product instrumentation or a synthetic TestKeyDown,
+// contaminating the experiment.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -50,7 +57,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 const CLSID kClsid{0xa895b83f, 0x8f60, 0x4990, {0xa4, 0x8f, 0x17, 0x82, 0x1e, 0x3b, 0xc1, 0x4a}};
 const GUID kProfile{0x8106db80, 0x2dc6, 0x4558, {0xb3, 0x68, 0x86, 0xd2, 0x6f, 0x78, 0xec, 0x68}};
-const GUID kInputScope{0x1713dd5a, 0x68e7, 0x4a5b, {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
+const GUID kInputScope{0x1713dd5a, 0x68e7, 0x4a5b, {0x9a, 0xf6, 0x59, 0x5c, 0x77, 0x7d, 0x8d}};
 constexpr LANGID kLanguage = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
 constexpr wchar_t kWindowClass[] = L"WowTypeColdStartProbeOwnedWindow";
 std::string utf8(const std::wstring& value) {
@@ -283,7 +290,7 @@ struct OwnedWindow {
         UINT ordinal = 0;
         const ULONGLONG start = GetTickCount64();
         for (WORD key : keys) {
-            const int readyBefore = readiness ? readiness->sample() : -1; // Observe; NEVER wait in cold input.
+            const int readyBefore = readiness ? readiness->sample() : -1; // Diagnostic only; no observer in original cold/recovery.
             if (!isSafeForeground(stage)) return false;
             for (int modifier : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN}) {
                 if (GetAsyncKeyState(modifier) & 0x8000) { std::printf("pid=%lu RESULT=BLOCKED held-modifier\n", GetCurrentProcessId()); return false; }
@@ -442,14 +449,20 @@ HRESULT activateWowType(Tsf& tsf, DWORD flags, const char* stage) {
 }
 int waitForEngine(EngineReadyLog& log) {
     const ULONGLONG start = GetTickCount64(), deadline = start + 8000;
-    std::printf("pid=%lu ENGINE_WAIT_BEGIN max-ms=8000 read-cap=1048576 own-PID-only=1 no-input=1 no-profile-switch=1\n", GetCurrentProcessId());
+    std::printf("pid=%lu ENGINE_WAIT_BEGIN observation-budget-ms=8000 nominal-budget=1 parent-watchdog-ms=60000 read-cap=1048576 own-PID-only=1 no-input=1 no-profile-switch=1\n", GetCurrentProcessId());
     for (;;) {
-        const int state = log.sample();
+        // Do not start another read at/after the deadline. Synchronous I/O and
+        // message dispatch can overrun this nominal budget; reject late results.
+        const ULONGLONG beforeSample = GetTickCount64();
+        const int state = beforeSample < deadline ? log.sample() : 0;
         const ULONGLONG now = GetTickCount64();
-        if (state != 0 || now >= deadline) {
-            const int exit = state == 1 ? 0 : state == -1 ? 25 : 24;
-            std::printf("pid=%lu ENGINE_WAIT_MARKER=%s waited-ms=%llu child-elapsed-ms=%llu read-bytes=%llu error=%lu input-sent=0\n",
-                GetCurrentProcessId(), state == 1 ? "OBSERVED" : state == -1 ? "BLOCKED" : "ENGINE_NOT_READY", now - start, now - log.started, log.bytesRead(), log.error());
+        const bool budgetExpired = now >= deadline;
+        if (state != 0 || budgetExpired) {
+            const int exit = budgetExpired ? 24 : state == 1 ? 0 : 25;
+            std::printf("pid=%lu ENGINE_WAIT_MARKER=%s waited-ms=%llu child-elapsed-ms=%llu read-bytes=%llu error=%lu late-marker-rejected=%d CONCLUSION=%s input-sent=0\n",
+                GetCurrentProcessId(), exit == 0 ? "OBSERVED" : exit == 25 ? "BLOCKED" : "READY_MARKER_NOT_OBSERVED",
+                now - start, now - log.started, log.bytesRead(), log.error(), budgetExpired && state == 1,
+                exit == 0 ? "READY_MARKER_OBSERVED" : "INCONCLUSIVE");
             return exit;
         }
         pump(static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(50))));
@@ -457,7 +470,8 @@ int waitForEngine(EngineReadyLog& log) {
 }
 int child(bool rich, bool waitEngine = false) {
     std::printf("pid=%lu MODE=%s control=%s NO-child-ActivateProfile-before-input NO-warmup-keys\n", GetCurrentProcessId(), waitEngine ? "engine-wait-child" : "cold-child", rich ? "RichEdit" : "EDIT");
-    EngineReadyLog readiness; // Baseline before the child's TSF/TIP can start loading.
+    std::unique_ptr<EngineReadyLog> readiness;
+    if (waitEngine) readiness = std::make_unique<EngineReadyLog>(); // Diagnostic-only baseline before TSF/TIP startup.
     Tsf tsf; if (!tsf.initialize()) return 21;
     OwnedWindow window; if (!window.create(rich)) return 21;
     if (!window.focus(waitEngine ? "ready.focus" : "cold.focus")) { std::puts("RESULT=BLOCKED foreground-denied"); return 20; }
@@ -465,21 +479,20 @@ int child(bool rich, bool waitEngine = false) {
     snapshot(tsf, waitEngine ? "ready.before" : "cold.before"); // No edit-lock/scope preflight.
     if (waitEngine) {
         if (!inherited) { std::printf("pid=%lu ENGINE_WAIT_RESULT=PROFILE_NOT_INHERITED no-input=1\n", GetCurrentProcessId()); return 12; }
-        const int waiting = waitForEngine(readiness);
-        if (waiting) { std::printf("pid=%lu ENGINE_WAIT_RESULT=%s no-input=1\n", GetCurrentProcessId(), waiting == 24 ? "ENGINE_NOT_READY" : "BLOCKED_LOG_OBSERVER"); return waiting; }
+        const int waiting = waitForEngine(*readiness);
+        if (waiting) { std::printf("pid=%lu ENGINE_WAIT_RESULT=%s CONCLUSION=INCONCLUSIVE no-input=1\n", GetCurrentProcessId(), waiting == 24 ? "READY_MARKER_NOT_OBSERVED" : "BLOCKED_LOG_OBSERVER"); return waiting; }
         if (!window.isSafeForeground("ready.before-input")) { std::printf("pid=%lu ENGINE_WAIT_RESULT=BLOCKED no-input=1\n", GetCurrentProcessId()); return 20; }
         const bool selected = profileState(tsf, "ready.after-wait");
         if (!selected) { std::printf("pid=%lu ENGINE_WAIT_RESULT=PROFILE_NOT_INHERITED no-input=1\n", GetCurrentProcessId()); return 12; }
         snapshot(tsf, "ready.after-wait"); // Log gate as found; never write/reopen it.
-        if (!window.typeFixed("ready.input", &readiness)) { std::printf("pid=%lu ENGINE_WAIT_RESULT=BLOCKED\n", GetCurrentProcessId()); return 20; }
+        if (!window.typeFixed("ready.input", readiness.get())) { std::printf("pid=%lu ENGINE_WAIT_RESULT=BLOCKED\n", GetCurrentProcessId()); return 20; }
         const bool passed = window.reportText("ready.after");
         scopeProbe(tsf, "ready.after-api");
         std::printf("pid=%lu ENGINE_WAIT_RESULT=%s control=%s marker-observed=1 no-profile-switch=1 no-recovery=1 cold-result-unchanged=1\n", GetCurrentProcessId(), passed ? "PASS" : "FAIL", rich ? "RichEdit" : "EDIT");
         return passed ? 0 : 26; // NEVER fall through to the off/on recovery experiment.
     }
-    if (!window.typeFixed("cold.input", &readiness)) { std::puts("RESULT=BLOCKED cold-input-guard"); return 20; }
+    if (!window.typeFixed("cold.input")) { std::puts("RESULT=BLOCKED cold-input-guard"); return 20; }
     const bool cold = window.reportText("cold.after");
-    std::printf("pid=%lu cold-after-ready-marker=%d observer-read-bytes=%llu\n", GetCurrentProcessId(), readiness.sample(), readiness.bytesRead());
     scopeProbe(tsf, "cold.after-api");
     std::printf("pid=%lu COLD_RESULT=%s\n", GetCurrentProcessId(), !inherited ? "PROFILE_NOT_INHERITED" : cold ? "PASS" : "FAIL");
     // Original explicit, separately labelled recovery action. Never overwrites cold.
@@ -492,7 +505,7 @@ int child(bool rich, bool waitEngine = false) {
     pump(1000); SetWindowTextW(window.edit, L"");
     if (!window.focus("control.focus")) return 20;
     const bool selected = profileState(tsf, "control.before"); snapshot(tsf, "control.before");
-    if (!window.typeFixed("control.input", &readiness)) return 20;
+    if (!window.typeFixed("control.input")) return 20;
     const bool control = window.reportText("control.after") && selected && SUCCEEDED(off) && SUCCEEDED(on);
     scopeProbe(tsf, "control.after-api");
     std::printf("pid=%lu CONTROL_RESULT=%s COLD_RESULT=%s\n", GetCurrentProcessId(), control ? "PASS" : "FAIL", !inherited ? "PROFILE_NOT_INHERITED" : cold ? "PASS" : "FAIL");
@@ -577,7 +590,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--selftest-ready-matcher") return matcherSelfTest();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment apartment; if (FAILED(apartment.result)) return 21;
-    std::printf("pid=%lu PROBE_VERSION=2 OS-TSF REAL-installed-DLL fixed-owned-window-input-only product-internal-state=NOT_OBSERVED\n", GetCurrentProcessId());
+    std::printf("pid=%lu PROBE_VERSION=3 OS-TSF REAL-installed-DLL fixed-owned-window-input-only product-internal-state=NOT_OBSERVED\n", GetCurrentProcessId());
     if (argc == 1) return parent();
     if (argc == 2 && std::wstring(argv[1]) == L"--with-engine-wait") return parent(true);
     if (argc == 2 && std::wstring(argv[1]) == L"--api-probe") return apiOnly();
