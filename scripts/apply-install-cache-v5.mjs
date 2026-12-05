@@ -1,12 +1,10 @@
 // Product installer correction, not an acceptance-probe warmup.
 // Run after ordinary v5 preparation, or alone against the unchanged installer.
-// The existing CLI builds the immutable installed lexicon's shared index before
-// registering/enabling the TIP. No TSF activation, key input, or user dictionary.
+// Prepare the immutable installed lexicon index before registering the TIP.
 import { edit } from './preview-edit.mjs';
 edit('windows/install.ps1', s => {
   s.replace("function Invoke-Regsvr32([string[]]$Arguments) { Invoke-Checked (Join-Path $env:SystemRoot 'System32\\regsvr32.exe') $Arguments }", `function Initialize-BundledLexiconCache([string]$Directory, [string[]]$Payload) {
     # Only execute files already verified and installed by Get-Payload.
-    # Minimal packages without the diagnostic CLI retain ordinary runtime loading.
     if ($Payload -notcontains 'tools\\wowtype-check.exe' -or $Payload -notcontains 'tools\\wowtype_core.dll') {
         Write-Warning 'Bundled cache preparation unavailable: packaged core/check tool missing.'
         return
@@ -26,14 +24,12 @@ edit('windows/install.ps1', s => {
     }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $check
-    # Quotes are explicit because PowerShell 5.1 joins Start-Process arguments.
     $info.Arguments = '--lexicon "' + $lexicon + '" --lm "' + $lm + '" --s2t "' + $conversion + '" --arpa "" --user-dict ""'
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    # Do not let an environment variable select any user's private dictionaries.
     foreach ($key in @('WOWTYPE_USER_DICT', 'WOWTYPE_ARPA', 'WOWTYPE_LEXICON', 'WOWTYPE_LM', 'WOWTYPE_S2T')) {
         [void]$info.EnvironmentVariables.Remove($key)
     }
@@ -64,5 +60,9 @@ edit('windows/install.ps1', s => {
 function Invoke-Regsvr32([string[]]$Arguments) { Invoke-Checked (Join-Path $env:SystemRoot 'System32\\regsvr32.exe') $Arguments }`);
   s.replace(`            $dll = Join-Path $Target 'wowtype.dll'
             $settings = Join-Path $Target 'wowtype-settings.exe'
-            $registrationAttempted = $true;`, 'NOT_USED');
+            $registrationAttempted = $true`, `            $dll = Join-Path $Target 'wowtype.dll'
+            $settings = Join-Path $Target 'wowtype-settings.exe'
+            Initialize-BundledLexiconCache $Target $payload
+            $registrationAttempted = $true`);
 });
+console.log('Installer cache materialized: installed bundled data only; no input/profile prewarming.');
