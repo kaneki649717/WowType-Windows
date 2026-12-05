@@ -1,0 +1,72 @@
+name: WowType v5 cold Composer real-core regression
+
+'on':
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-v5-cold-composer-regression.yml
+      - scripts/apply-cold-composer-v5.mjs
+      - scripts/apply-cold-host-v5.mjs
+      - windows/tests/cold_engine_contract_test.cpp
+      - windows/tests/cold_composer_fifo_test.cpp
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v5-cold-composer-regression
+  cancel-in-progress: true
+jobs:
+  source-check:
+    uses: ./.github/workflows/wowtype-v5-cold-source-check.yml
+  real-composer:
+    needs: source-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize exactly the same fixed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs
+          node scripts/apply-cold-composer-v5.mjs
+          node scripts/apply-cold-host-v5.mjs
+          git diff --cached --check
+          mkdir -p build/cold-logs
+          git diff --cached --binary | sha256sum | tee build/cold-logs/materialized-source.sha256
+      - name: Build actual Rust core and both Composer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          cargo build --locked -p wowtype-core --no-default-features
+          for test in cold_engine_contract_test cold_composer_fifo_test; do
+            c++ -std=c++17 -O0 -Wall -Wextra -DWOWTYPE_COLD_DEFERRED -Icore/include -Iwindows/src/common \
+              windows/src/common/*.cpp "windows/tests/$test.cpp" target/debug/libwowtype_core.a \
+              -lpthread -ldl -lm -o "build/$test"
+          done
+      - name: Execute both real state-machine test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          build/cold_engine_contract_test 2>&1 | tee build/cold-logs/cold-contract-after.log
+          build/cold_composer_fifo_test 2>&1 | tee build/cold-logs/cold-fifo-after.log
+      - name: Preserve the existing Composer and privacy regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          bash windows/test.sh 2>&1 | tee build/cold-logs/existing-composer.log
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: cold-composer-real-core-regression
+          path: build/cold-logs/
+          if-no-files-found: warn
+          retention-days: 3
