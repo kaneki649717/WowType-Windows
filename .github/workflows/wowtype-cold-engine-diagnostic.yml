@@ -1,0 +1,86 @@
+name: WowType cold-engine timing diagnostic (not a fix)
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - windows/tests/tsf_cold_start_probe.cpp
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: wowtype-cold-engine-diagnostic
+  cancel-in-progress: true
+
+jobs:
+  fresh-process-comparison:
+    if: github.repository == 'kaneki649717/WowType-Windows'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download the exact v5 payload from the completed source build
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: kaneki649717/WowType-Windows
+          run-id: 47490805051
+          artifact-ids: 15921161284
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v5-payload
+          merge-multiple: true
+      - name: Verify packaged payload and install it on a disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Join-Path $env:RUNNER_TEMP 'v5-payload\SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'Packaged checksum manifest is missing' }
+          foreach ($line in Get-Content -LiteralPath $manifest) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed payload checksum row' }
+            $path = Join-Path (Join-Path $env:RUNNER_TEMP 'v5-payload') $Matches[2]
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Matches[1]) { throw 'Payload checksum failed' }
+          }
+          $data = Join-Path $env:RUNNER_TEMP 'v5-engine-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          "WOWTYPE_DATA_DIR=$data"  $env:GITHUB_ENV
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+           "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$env:RUNNER_TEMP\v5-payload\install.ps1" -Target "$env:ProgramFiles\WowType" 22 | Tee-Object "$env:RUNNER_TEMP\engine-install.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Official installer failed; do not bypass its checks' }
+          Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | Format-List
+      - name: Compile the native probe with timing controls
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+      - name: Run untouched cold input and separate ready-only comparison
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+           .\tsf-cold-start-probe.exe 22 | Tee-Object "$env:RUNNER_TEMP\cold-original.txt"
+          $cold = $LASTEXITCODE
+           .\tsf-cold-start-probe.exe --with-engine-wait 22 | Tee-Object "$env:RUNNER_TEMP\cold-engine-ready-comparison.txt"
+          $ready = $LASTEXITCODE
+          "original_cold_exit=$cold ready_only_diagnostic_exit=$ready" | Tee-Object "$env:RUNNER_TEMP\comparison-summary.txt"
+          # This is a diagnostic run, not a release gate. Preserve either red
+          # result; only block if the runner/probe reports an environment block.
+          if ($cold -in @(20,21,22,23) -or $ready -in @(20,21,22,23)) { throw 'Diagnostic environment blocked; see exact probe results' }
+      - name: Retain diagnostic results only
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cold-engine-readiness-comparison
+          path: |
+            ${{ runner.temp }}/engine-install.txt
+            ${{ runner.temp }}/cold-original.txt
+            ${{ runner.temp }}/cold-engine-ready-comparison.txt
+            ${{ runner.temp }}/comparison-summary.txt
+          if-no-files-found: warn
+          retention-days: 3
