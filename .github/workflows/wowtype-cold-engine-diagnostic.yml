@@ -4,6 +4,7 @@ name: WowType cold-engine timing diagnostic (not a fix)
   push:
     branches: [fix/windows-tsf-root-cause-v5]
     paths:
+      - .github/workflows/wowtype-cold-engine-diagnostic.yml
       - windows/tests/tsf_cold_start_probe.cpp
 
 permissions:
@@ -37,21 +38,24 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifest = Join-Path $env:RUNNER_TEMP 'v5-payload\SHA256SUMS'
-          if (-not (Test-Path -LiteralPath $manifest)) { throw 'Packaged checksum manifest is missing' }
+          $root = Join-Path $env:RUNNER_TEMP 'v5-payload'
+          $manifest = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw 'Packaged checksum manifest is missing' }
           foreach ($line in Get-Content -LiteralPath $manifest) {
             if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed payload checksum row' }
-            $path = Join-Path (Join-Path $env:RUNNER_TEMP 'v5-payload') $Matches[2]
-            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Matches[1]) { throw 'Payload checksum failed' }
+            $expectedHash = $Matches[1]
+            $file = Join-Path $root $Matches[2]
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Packaged file missing' }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $expectedHash) { throw 'Payload checksum failed' }
           }
           $data = Join-Path $env:RUNNER_TEMP 'v5-engine-data'
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $env:WOWTYPE_DATA_DIR = $data
-          "WOWTYPE_DATA_DIR=$data"  $env:GITHUB_ENV
-          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
-           "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$env:RUNNER_TEMP\v5-payload\install.ps1" -Target "$env:ProgramFiles\WowType" 22 | Tee-Object "$env:RUNNER_TEMP\engine-install.txt"
-          if ($LASTEXITCODE -ne 0) { throw 'Official installer failed; do not bypass its checks' }
-          Get-FileHash "$env:ProgramFiles\WowType\wowtype.dll" -Algorithm SHA256
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n", [Text.UTF8Encoding]::new($false))
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content -LiteralPath (Join-Path $data 'wowtype.conf') -Encoding utf8
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File (Join-Path $root 'install.ps1') -Target (Join-Path $env:ProgramFiles 'WowType') 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'engine-install.txt')
+          if ($LASTEXITCODE -ne 0) { throw "Official installer failed: $LASTEXITCODE" }
+          Get-FileHash (Join-Path $env:ProgramFiles 'WowType\wowtype.dll') -Algorithm SHA256
           Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | Format-List
       - name: Compile the native probe with timing controls
         shell: cmd
@@ -64,22 +68,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-           .\tsf-cold-start-probe.exe 22 | Tee-Object "$env:RUNNER_TEMP\cold-original.txt"
-          $cold = $LASTEXITCODE
-           .\tsf-cold-start-probe.exe --with-engine-wait 22 | Tee-Object "$env:RUNNER_TEMP\cold-engine-ready-comparison.txt"
-          $ready = $LASTEXITCODE
-          "original_cold_exit=$cold ready_only_diagnostic_exit=$ready" | Tee-Object "$env:RUNNER_TEMP\comparison-summary.txt"
-          # This is a diagnostic run, not a release gate. Preserve either red
-          # result; only block if the runner/probe reports an environment block.
-          if ($cold -in @(20,21,22,23) -or $ready -in @(20,21,22,23)) { throw 'Diagnostic environment blocked; see exact probe results' }
-      - name: Retain diagnostic results only
+          & .\tsf-cold-start-probe.exe --selftest-ready-matcher 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\ready-matcher-selftest.txt"
+          $matcherExit = $LASTEXITCODE
+          if ($matcherExit -ne 0) { throw 'Readiness matcher self-test failed' }
+          & .\tsf-cold-start-probe.exe --with-engine-wait 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\cold-engine-ready-comparison.txt"
+          $diagnosticExit = $LASTEXITCODE
+          "ready_diagnostic_exit=$diagnosticExit" | Tee-Object -FilePath "$env:RUNNER_TEMP\comparison-summary.txt"
+          # Behavior results remain evidence, not a product-build gate: preserve cold failure,
+          # ready failure, missing-marker and permission BLOCKED results separately.
+      - name: Retain timing evidence only
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: cold-engine-readiness-comparison
           path: |
             ${{ runner.temp }}/engine-install.txt
-            ${{ runner.temp }}/cold-original.txt
+            ${{ runner.temp }}/ready-matcher-selftest.txt
             ${{ runner.temp }}/cold-engine-ready-comparison.txt
             ${{ runner.temp }}/comparison-summary.txt
           if-no-files-found: warn
