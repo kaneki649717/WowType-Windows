@@ -1,0 +1,55 @@
+name: WowType cold-engine host SDK regression (not release)
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - .github/workflows/wowtype-cold-host-sdk.yml
+      - scripts/test-cold-host-v5.mjs
+      - windows/tests/cold_engine_host_test.cpp
+      - scripts/prepare-startup-scope-v5.sh
+      - scripts/apply-input-privacy-v5.mjs
+      - scripts/apply-candidate-retry-v5.mjs
+      - scripts/apply-cold-host-v5.mjs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wowtype-cold-engine-host-sdk
+  cancel-in-progress: true
+
+jobs:
+  sdk-com:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Keep exact LF source on disposable runner
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Materialize staged source and extract exact production functions first
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/test-cold-host-v5.mjs
+          bash scripts/prepare-startup-scope-v5.sh
+          node scripts/apply-input-privacy-v5.mjs
+          node scripts/apply-candidate-retry-v5.mjs --fixes-only
+          node scripts/apply-cold-host-v5.mjs
+          git diff --cached --check
+          node scripts/test-cold-host-v5.mjs | tee cold-host-source-manifest.json.txt
+          grep -q '^COLD_HOST_MATERIALIZED=PASS' cold-host-source-manifest.json.txt
+      - name: Compile actual extracted methods against Windows SDK COM fakes
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /Icore/include windows/tests/cold_engine_host_test.cpp /Fe:build/cold-engine-host.exe /Fo:build/cold-engine-host.obj /link ole32.lib oleaut32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          build\cold-engine-host.exe
+          if errorlevel 1 exit /b 1
