@@ -1,0 +1,91 @@
+name: Windows Search read-only observer safety and standalone EXE
+
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - windows/tests/tsf_search_readonly_observer.cpp
+      - .github/workflows/windows-search-readonly-observer.yml
+      - docs/windows-search-readonly-observer.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-search-readonly-observer
+  cancel-in-progress: false
+
+jobs:
+  observer:
+    if: github.ref == 'refs/heads/fix/windows-tsf-root-cause-v5'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify isolated scope and exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -ne 'refs/heads/fix/windows-tsf-root-cause-v5') { throw 'Wrong branch' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong source revision' }
+          New-Item -ItemType Directory -Force -Path observer-out | Out-Null
+          $env:GITHUB_SHA | Set-Content observer-out/source-commit.txt -Encoding ascii
+      - name: Compile standalone SDK helper without product preparation or installation
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /WX /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_search_readonly_observer.cpp /Fe:observer-out/SearchReadonlyObserver.exe /Fo:observer-out/observer.obj /link user32.lib advapi32.lib dwmapi.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+          dumpbin /imports observer-out\SearchReadonlyObserver.exe > observer-out\imports.txt
+          if errorlevel 1 exit /b 1
+          dumpbin /headers observer-out\SearchReadonlyObserver.exe > observer-out\headers.txt
+          if errorlevel 1 exit /b 1
+      - name: Run real EXE safety tests on current-process owned windows only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $json = & .\observer-out\SearchReadonlyObserver.exe --self-test
+          $code = $LASTEXITCODE
+          $json | Set-Content observer-out/selftest.json -Encoding utf8
+          $json
+          if ($code -ne 0) { throw "Compiled self-tests failed: $code" }
+          $parsed = $json | ConvertFrom-Json
+          if ($parsed.result -ne 'SELF_TEST_PASS' -or $parsed.failed -ne 0 -or $parsed.SearchHost -ne 'NOT_TESTED') { throw 'Self-test result invalid' }
+          if (@($parsed.tests).Count -lt 18) { throw 'Safety coverage incomplete' }
+          $blocked = & .\observer-out\SearchReadonlyObserver.exe --pid $PID --seconds 1 --ack-read-only
+          $code = $LASTEXITCODE
+          $blocked | Set-Content observer-out/foreign-target-rejection.json -Encoding utf8
+          if ($code -ne 20 -or ($blocked | ConvertFrom-Json).result -ne 'IDENTITY_BLOCKED') { throw 'Foreign non-SearchHost process was not rejected' }
+          $invalid = & .\observer-out\SearchReadonlyObserver.exe --self-test --pid $PID
+          $code = $LASTEXITCODE
+          if ($code -ne 2 -or ($invalid | ConvertFrom-Json).result -ne 'INVALID_ARGUMENTS') { throw 'Self-test accepted a target override' }
+      - name: Inspect actual PE imports and package verified helper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $imports = Get-Content observer-out/imports.txt -Raw
+          $forbidden = '\b(SendInput|keybd_event|mouse_event|SendMessage[A-Z]*|PostMessage[A-Z]*|ReadProcessMemory|WriteProcessMemory|VirtualAllocEx|CreateRemoteThread|SetWindowsHookEx[A-Z]*|GetWindowText[A-Z]*|GetWindowTextLength[A-Z]*|GetClipboardData|OpenClipboard|PrintWindow|BitBlt|GetDC|GetWindowDC|SwitchDesktop|OpenDesktop[A-Z]*|SetThreadDesktop|AttachThreadInput|AdjustTokenPrivileges|ImpersonateLoggedOnUser|SetWindowBand|GetWindowBand|SetForegroundWindow|ShellExecute[A-Z]*|CreateProcess[A-Z]*)\b'
+          if ($imports -match $forbidden) { throw "Forbidden API import: $($Matches[0])" }
+          foreach ($required in @('EnumWindows','SetWinEventHook','UnhookWinEvent','WindowFromPoint','GetGUIThreadInfo','GetLayeredWindowAttributes','DwmGetWindowAttribute','QueryFullProcessImageNameW')) {
+            if ($imports -notmatch "\b$required\b") { throw "Missing observable API: $required" }
+          }
+          if ((Get-Content observer-out/headers.txt -Raw) -notmatch '8664 machine') { throw 'Expected native x64 PE' }
+          Copy-Item docs/windows-search-readonly-observer.md observer-out/README.md
+          Remove-Item observer-out/observer.obj
+          $files = @('SearchReadonlyObserver.exe','README.md','source-commit.txt','selftest.json','foreign-target-rejection.json','imports.txt','headers.txt')
+          $hashes = foreach ($file in $files) { $h = Get-FileHash (Join-Path observer-out $file) -Algorithm SHA256; "$($h.Hash.ToLowerInvariant())  $file" }
+          $hashes | Set-Content observer-out/SHA256SUMS.txt -Encoding ascii
+          $hashes
+          'Standalone observer only; no product DLL build/install, no SearchHost observation, no pixel acceptance.' | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Retain verified standalone EXE and safety evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: windows-search-readonly-observer-x64
+          path: observer-out/
+          if-no-files-found: error
+          retention-days: 14
