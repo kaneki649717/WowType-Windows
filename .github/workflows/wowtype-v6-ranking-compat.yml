@@ -5,6 +5,8 @@ name: WowType v6 ranking reading compatibility
     branches: [fix/windows-tsf-root-cause-v5]
     paths:
       - scripts/apply-ranking-compat-v6*.mjs
+      - scripts/apply-ranking-match-boundaries-v6.mjs
+      - scripts/prepare-ranking-compat-v6.mjs
       - scripts/apply-ranking-reading-store-v6.mjs
       - core/src/ranking_*v6_tests.rs
       - core/src/ranking_reading_helpers_v6.rs
@@ -35,7 +37,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Assemble installed-preview source then register identical target tests
+      - name: Assemble installed v2 source and register unchanged behavioral fixture
         shell: bash
         run: |
           set -euo pipefail
@@ -43,10 +45,8 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" | tee build/ranking-compat-evidence/source-sha.txt
           printf 'XDG_DATA_HOME=%s\nXDG_CACHE_HOME=%s\nWOWTYPE_DATA_DIR=%s\nWOWTYPE_V6_LEGACY_STORE=%s\n' "$RUNNER_TEMP/ranking-compat-data" "$RUNNER_TEMP/ranking-compat-cache" "$RUNNER_TEMP/ranking-compat-data" "$RUNNER_TEMP/ranking-old-product-store" >> "$GITHUB_ENV"
           bash scripts/prepare-final-v5.sh
-          node --check scripts/apply-ranking-compat-v6.mjs
-          node --check scripts/apply-ranking-compat-v6-extra.mjs
-          node scripts/apply-ranking-compat-v6.mjs --tests-only
-          node scripts/apply-ranking-compat-v6-extra.mjs --tests-only
+          node --check scripts/prepare-ranking-compat-v6.mjs
+          node scripts/prepare-ranking-compat-v6.mjs --tests-only
           git diff --cached --check
       - name: Install pinned native Rust toolchain
         shell: bash
@@ -92,13 +92,12 @@ jobs:
           grep -q 'V6_TSV_UNKNOWN_ALIAS_IS_NOT_EXPLICIT' build/ranking-compat-evidence/behavior-before.log
           echo 'V6_OLD_PRODUCT_BEHAVIOR_RED=PASS COMPILE_ALREADY_SUCCEEDED=1'
           cargo build --locked -p wowtype-core --no-default-features 2>&1 | tee build/ranking-compat-evidence/build-before.log
-      - name: Apply reading-scoped ranking and v3 fixes only
+      - name: Apply all v6 reading fixes without changing target assertions
         shell: bash
         run: |
           set -euo pipefail
           node --check scripts/apply-ranking-reading-store-v6.mjs
-          node scripts/apply-ranking-compat-v6.mjs --fixes-only
-          node scripts/apply-ranking-compat-v6-extra.mjs --fixes-only
+          node scripts/prepare-ranking-compat-v6.mjs --fixes-only
           git diff --cached --check
           git diff --cached --binary > build/ranking-compat-evidence/materialized-v6.patch
           git hash-object core/src/lib.rs core/src/lexicon.rs core/src/learning_store.rs core/src/learn.rs | tee build/ranking-compat-evidence/materialized-source-objects.txt
@@ -109,7 +108,7 @@ jobs:
           cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ -- --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/behavior-after.log
           cargo test --locked -p wowtype-core --no-default-features --lib ranking_compat_v6_tests::migration::v6_ranking_actual_mixed_version_writer_cannot_overwrite_v3 -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/actual-mixed-writers.log
           echo 'V6_SAME_ASSERTIONS_GREEN_AND_OLD_WRITER_FAIL_CLOSED=PASS'
-      - name: Preserve previous ranking privacy and full native core regressions
+      - name: Preserve old ranking privacy and full native library regressions
         shell: bash
         run: |
           set -euo pipefail
@@ -123,7 +122,7 @@ jobs:
           set -euo pipefail
           c++ -std=c++17 -O0 -Wall -Wextra -Icore/include -Iwindows/src/common windows/src/common/*.cpp windows/tests/personal_rank_cabi_test.cpp target/debug/libwowtype_core.a -lpthread -ldl -lm -o build/personal-rank-v6
           build/personal-rank-v6 2>&1 | tee build/ranking-compat-evidence/composer-cabi-after.log
-      - name: Measure bundled first index build in release then build native core
+      - name: Measure true first base index build then build native release core
         shell: bash
         run: |
           set -euo pipefail
