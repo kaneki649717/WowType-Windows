@@ -1,0 +1,59 @@
+name: WowType v6 ranking reading compatibility
+'on':
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - scripts/apply-ranking-compat-v6.mjs
+      - core/src/ranking_compat_v6_tests.rs
+      - .github/workflows/wowtype-v6-ranking-compat.yml
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-v6-ranking-compat
+  cancel-in-progress: false
+jobs:
+  reading-compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Assemble installed-preview source then register evidence tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ranking-compat-evidence
+          printf '%s\n' "$GITHUB_SHA" | tee build/ranking-compat-evidence/source-sha.txt
+          bash scripts/prepare-final-v5.sh
+          node --check scripts/apply-ranking-compat-v6.mjs
+          node scripts/apply-ranking-compat-v6.mjs --tests-only
+          git diff --cached --check
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real Engine tests before inspecting behavior
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          CARGO_BUILD_JOBS: 2
+        run: cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ --no-run
+      - name: Inspect actual bundled reading and candidate provenance
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          CARGO_BUILD_JOBS: 2
+          XDG_DATA_HOME: ${{ runner.temp }}/ranking-compat-data
+          XDG_CACHE_HOME: ${{ runner.temp }}/ranking-compat-cache
+          WOWTYPE_DATA_DIR: ${{ runner.temp }}/ranking-compat-data
+        run: |
+          set -euo pipefail
+          unset WOWTYPE_USER_DICT WOWTYPE_LEXICON WOWTYPE_LM WOWTYPE_ARPA WOWTYPE_S2T
+          cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ -- --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/bundled-inspect.log
+          cargo build --locked -p wowtype-core --no-default-features
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: ranking-compat-evidence
+          path: build/ranking-compat-evidence/
+          retention-days: 7
