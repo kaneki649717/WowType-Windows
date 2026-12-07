@@ -2,6 +2,7 @@
 # Complete verified-v5 foundation plus reading-scoped v6. Cloud runners only.
 # Keep v5 unchanged: it is the installed-v2 baseline used by red/green tests.
 set -euo pipefail
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 bash scripts/prepare-final-v5.sh
 node --check scripts/prepare-ranking-compat-v6.mjs
@@ -15,7 +16,8 @@ fi
 mkdir -p build/final-evidence
 git rev-parse HEAD > build/final-evidence/base-source-commit.txt
 git diff --cached --binary > build/final-evidence/materialized-source.patch
-sha256sum build/final-evidence/materialized-source.patch > build/final-evidence/materialized-source.sha256
+# Binary mode fixes both the bytes and manifest marker across GNU/MSYS runners.
+sha256sum --binary build/final-evidence/materialized-source.patch > build/final-evidence/materialized-source.sha256
 git ls-files -z core/src core/include core/tests windows/src windows/tests windows/install.ps1 windows/install_and_verify.ps1 scripts \
-  | sort -z | xargs -0 sha256sum > build/final-evidence/source-files.sha256
+  | sort -z | xargs -0 sha256sum --binary > build/final-evidence/source-files.sha256
 printf '%s\n' 'FINAL_V6_SOURCE_ASSEMBLED=1 PACKAGE_AND_NATIVE_ACCEPTANCE_NOT_YET_RUN=1'
