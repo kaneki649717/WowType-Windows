@@ -49,6 +49,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Rejection cases intentionally return 20/2; check them explicitly below.
+          $PSNativeCommandUseErrorActionPreference = $false
           $json = & .\observer-out\SearchReadonlyObserver.exe --self-test
           $code = $LASTEXITCODE
           $json | Set-Content observer-out/selftest.json -Encoding utf8
@@ -56,14 +58,18 @@ jobs:
           if ($code -ne 0) { throw "Compiled self-tests failed: $code" }
           $parsed = $json | ConvertFrom-Json
           if ($parsed.result -ne 'SELF_TEST_PASS' -or $parsed.failed -ne 0 -or $parsed.SearchHost -ne 'NOT_TESTED') { throw 'Self-test result invalid' }
-          if (@($parsed.tests).Count -lt 18) { throw 'Safety coverage incomplete' }
+          if (@($parsed.tests).Count -lt 18 -or @($parsed.tests | Where-Object { -not $_.pass }).Count -ne 0) { throw 'Safety coverage incomplete' }
           $blocked = & .\observer-out\SearchReadonlyObserver.exe --pid $PID --seconds 1 --ack-read-only
           $code = $LASTEXITCODE
           $blocked | Set-Content observer-out/foreign-target-rejection.json -Encoding utf8
+          $blocked
           if ($code -ne 20 -or ($blocked | ConvertFrom-Json).result -ne 'IDENTITY_BLOCKED') { throw 'Foreign non-SearchHost process was not rejected' }
           $invalid = & .\observer-out\SearchReadonlyObserver.exe --self-test --pid $PID
           $code = $LASTEXITCODE
+          $invalid
           if ($code -ne 2 -or ($invalid | ConvertFrom-Json).result -ne 'INVALID_ARGUMENTS') { throw 'Self-test accepted a target override' }
+          # GitHub's pwsh wrapper otherwise propagates the last expected nonzero.
+          exit 0
       - name: Inspect actual PE imports and package verified helper
         shell: pwsh
         run: |
