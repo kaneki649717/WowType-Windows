@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 const mode = process.argv[2] ?? '--combined';
 if (!['--tests-only', '--fixes-only', '--combined'].includes(mode)) throw new Error('bad mode');
-for (const script of ['apply-ranking-compat-v6.mjs', 'apply-ranking-compat-v6-extra.mjs', 'apply-ranking-match-boundaries-v6.mjs']) {
+for (const script of ['apply-ranking-compat-v6.mjs', 'apply-ranking-compat-v6-extra.mjs', 'apply-ranking-match-boundaries-v6.mjs', 'apply-ranking-bundled-evidence-v6.mjs']) {
   execFileSync(process.execPath, ['--check', `scripts/${script}`], { stdio: 'inherit' });
   execFileSync(process.execPath, [`scripts/${script}`, mode], { stdio: 'inherit' });
 }
