@@ -6,6 +6,7 @@ name: WowType v6 ranking reading compatibility
     paths:
       - scripts/apply-ranking-compat-v6*.mjs
       - scripts/apply-ranking-match-boundaries-v6.mjs
+      - scripts/apply-ranking-backup-evidence-v6.mjs
       - scripts/prepare-ranking-compat-v6.mjs
       - scripts/apply-ranking-reading-store-v6.mjs
       - core/src/ranking_*v6_tests.rs
@@ -101,13 +102,18 @@ jobs:
           git diff --cached --check
           git diff --cached --binary > build/ranking-compat-evidence/materialized-v6.patch
           git hash-object core/src/lib.rs core/src/lexicon.rs core/src/learning_store.rs core/src/learn.rs | tee build/ranking-compat-evidence/materialized-source-objects.txt
-      - name: Prove identical Engine Session assertions green
+      - name: Prove identical Engine assertions and real failed-publish window green
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$WOWTYPE_V6_OLD_TEST_BIN"
+          test -f "$WOWTYPE_V6_OLD_TEST_BIN"
           cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ -- --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/behavior-after.log
+          grep -q '^V6_REAL_OLD_WRITER_FAILED_PUBLISH_WINDOW_PASS ' build/ranking-compat-evidence/behavior-after.log
+          grep -q '^V6_TWO_ACTUAL_V3_PROCESSES_PASS ' build/ranking-compat-evidence/behavior-after.log
           cargo test --locked -p wowtype-core --no-default-features --lib ranking_compat_v6_tests::migration::v6_ranking_actual_mixed_version_writer_cannot_overwrite_v3 -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/actual-mixed-writers.log
-          echo 'V6_SAME_ASSERTIONS_GREEN_AND_OLD_WRITER_FAIL_CLOSED=PASS'
+          grep -q '^V6_MIXED_REAL_PROCESSES_PASS ' build/ranking-compat-evidence/actual-mixed-writers.log
+          echo 'V6_SAME_ASSERTIONS_GREEN_AND_REAL_A_B_BACKUPS_AND_MIXED_WRITERS=PASS'
       - name: Preserve old ranking privacy and full native library regressions
         shell: bash
         run: |
