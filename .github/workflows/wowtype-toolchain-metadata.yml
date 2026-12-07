@@ -1,0 +1,54 @@
+name: WowType pinned Ubuntu package metadata diagnostic
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths: [.github/workflows/wowtype-toolchain-metadata.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Query unchanged official repositories in exact pinned base, without installing packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/wowtype-package-metadata"
+          mkdir -p "$out"
+          printf '%s\n' "$GITHUB_SHA" > "$out/source-commit.txt"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/windows/Dockerfile.cross,target=/expected-Dockerfile,readonly" \
+            --mount "type=bind,source=$out,target=/evidence" \
+            ubuntu@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac bash -s <<'QUERY'
+          set -euo pipefail
+          export LC_ALL=C
+          apt-get -o Acquire::Retries=3 update 2>&1 | tee /evidence/apt-update.log
+          dpkg --print-architecture | tee /evidence/architecture.txt
+          apt-cache policy libicu74 | tee /evidence/libicu74-policy.txt
+          apt-cache madison libicu74 | tee /evidence/libicu74-versions.txt
+          apt-cache show libicu74 | tee /evidence/libicu74-records.txt
+          awk '/^[[:space:]]+[a-z0-9][a-z0-9+.-]*=/ { print $1 }' /expected-Dockerfile > /evidence/expected-pins.txt
+          : > /evidence/pin-availability.tsv
+          while IFS= read -r spec; do
+            package=${spec%%=*}
+            expected=${spec#*=}
+            candidate=$(apt-cache policy "$package" | awk '/Candidate:/ {print $2; exit}')
+            available=$(apt-cache madison "$package" | awk -F'|' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')
+            if printf '%s\n' "$available" | grep -Fxq "$expected"; then status=AVAILABLE; else status=UNAVAILABLE; fi
+            printf '%s\t%s\t%s\t%s\n' "$package" "$expected" "$candidate" "$status" | tee -a /evidence/pin-availability.tsv
+          done < /evidence/expected-pins.txt
+          printf '%s\n' 'METADATA_ONLY no-product-change no-package-install no-repository-replacement no-signature-check-bypass' | tee /evidence/boundaries.txt
+          QUERY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: ubuntu-pinned-package-metadata
+          path: ${{ runner.temp }}/wowtype-package-metadata/
+          if-no-files-found: warn
+          retention-days: 7
