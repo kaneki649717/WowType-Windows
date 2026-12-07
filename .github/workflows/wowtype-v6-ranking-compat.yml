@@ -16,11 +16,18 @@ jobs:
   reading-compatibility:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      CARGO_BUILD_JOBS: 2
+      XDG_DATA_HOME: ${{ runner.temp }}/ranking-compat-data
+      XDG_CACHE_HOME: ${{ runner.temp }}/ranking-compat-cache
+      WOWTYPE_DATA_DIR: ${{ runner.temp }}/ranking-compat-data
+      WOWTYPE_V6_LEGACY_STORE: ${{ runner.temp }}/ranking-old-product-store
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Assemble installed-preview source then register evidence tests
+      - name: Assemble installed-preview source then register identical target tests
         shell: bash
         run: |
           set -euo pipefail
@@ -33,24 +40,33 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - name: Compile real Engine tests before inspecting behavior
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.1
-          CARGO_BUILD_JOBS: 2
-        run: cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ --no-run
-      - name: Inspect actual bundled reading and candidate provenance
+      - name: Compile real Engine tests before behavioral red
         shell: bash
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.1
-          CARGO_BUILD_JOBS: 2
-          XDG_DATA_HOME: ${{ runner.temp }}/ranking-compat-data
-          XDG_CACHE_HOME: ${{ runner.temp }}/ranking-compat-cache
-          WOWTYPE_DATA_DIR: ${{ runner.temp }}/ranking-compat-data
+        run: |
+          set -euo pipefail
+          cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ --no-run 2>&1 | tee build/ranking-compat-evidence/compile-before.log
+      - name: Export real old-product polluted learning store
+        shell: bash
         run: |
           set -euo pipefail
           unset WOWTYPE_USER_DICT WOWTYPE_LEXICON WOWTYPE_LM WOWTYPE_ARPA WOWTYPE_S2T
-          cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ -- --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/bundled-inspect.log
-          cargo build --locked -p wowtype-core --no-default-features
+          cargo test --locked -p wowtype-core --no-default-features --lib ranking_compat_v6_tests::v6_ranking_export_old_selection_store -- --exact --ignored --nocapture 2>&1 | tee build/ranking-compat-evidence/legacy-export.log
+          cp "$WOWTYPE_V6_LEGACY_STORE/learning.v1.json" build/ranking-compat-evidence/legacy-export.json
+      - name: Prove old product behavior red without treating compile errors as red
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          cargo test --locked -p wowtype-core --no-default-features --lib v6_ranking_ -- --nocapture --test-threads=1 2>&1 | tee build/ranking-compat-evidence/behavior-before.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" = 101
+          grep -q 'test result: FAILED' build/ranking-compat-evidence/behavior-before.log
+          grep -q 'V6_FULL_NI_NOT_CONFIRMED_BY_N' build/ranking-compat-evidence/behavior-before.log
+          grep -q 'V6_CANONICAL_RESCUE' build/ranking-compat-evidence/behavior-before.log
+          grep -q 'V6_LEGACY_ALIAS_RECOVERS_WITHOUT_CLEAR' build/ranking-compat-evidence/behavior-before.log
+          echo 'V6_OLD_PRODUCT_BEHAVIOR_RED=PASS COMPILE_ALREADY_SUCCEEDED=1'
+          cargo build --locked -p wowtype-core --no-default-features 2>&1 | tee build/ranking-compat-evidence/build-before.log
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
