@@ -20,6 +20,25 @@ edit('core/src/learning_store.rs', s => {
   s.replace('struct State { generation: u64, frequency_format: bool, snapshot:', 'struct State { generation: u64, frequency_format: bool, reading_format: bool, snapshot:');
   s.replace('Self {generation:0,frequency_format:false,snapshot:', 'Self {generation:0,frequency_format:false,reading_format:false,snapshot:');
 
+  s.replace('struct Shared { memory:Mutex<Memory>,wake:Condvar,finished:Condvar }', rust`struct Shared {
+    memory:Mutex<Memory>,wake:Condvar,finished:Condvar,
+    #[cfg(test)]
+    v6_test_writer_gate:Mutex<()>,
+}`);
+  s.replace('    pub fn enabled(&self)->bool { self.shared.lock().enabled }', rust`    pub fn enabled(&self)->bool { self.shared.lock().enabled }
+    /// Test-only transaction scheduling; never hold this while calling this
+    /// store's wait/save. The old-binary peer has its own unmodified worker.
+    #[cfg(test)]
+    pub(crate) fn with_v6_test_writer_paused<T>(&self,body:impl FnOnce()->T)->T{
+        let _gate=self.shared.v6_test_writer_gate.lock().unwrap_or_else(|error|error.into_inner());
+        body()
+    }`);
+  s.replace('        let result=(||->Result<(State,u64,Option<String>)>{\n', rust`        let result=(||->Result<(State,u64,Option<String>)>{
+            // Outermost test-only disk gate: acquired before learning.lock and
+            // released on closure return, before memory acknowledgment/errors.
+            #[cfg(test)]
+            let _writer_gate=shared.v6_test_writer_gate.lock().unwrap_or_else(|error|error.into_inner());
+`);
   s.replace(rust`            let backup=directory.join(PRE_FREQUENCY_BACKUP);
             let previous=if !state.frequency_format && events.iter().any(|event|matches!(&event.operation, Operation::Change(Change::PersonalPick{..}))) && !backup.try_exists()? {Some(state.encode()?)}else{None};`, rust`            let backup=directory.join(PRE_FREQUENCY_BACKUP);
             let previous=if !state.frequency_format && events.iter().any(|event|matches!(&event.operation, Operation::Change(Change::PersonalPick{..}))) && !backup.try_exists()? {Some(state.encode()?)}else{None};
@@ -195,7 +214,7 @@ fn preserve_pre_reading_backup(directory:&Path,previous:&[u8])->Result<()>{
     // Validate both existing files before writing either. A damaged latest is
     // not silently repaired, even when the current preimage is otherwise valid.
     let first_exists=read_pre_reading_backup(&first)?.is_some();
-    read_pre_reading_backup(&latest)?;
+    let _latest=read_pre_reading_backup(&latest)?;
     if !first_exists{atomic_write(&first,previous)?;}
     // Always perform the atomic write so a latest write failure cannot publish
     // or acknowledge the event merely because its previous contents matched.
