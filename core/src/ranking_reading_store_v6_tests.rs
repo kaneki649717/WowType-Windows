@@ -6,7 +6,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Directory(std::path::PathBuf);
 impl Directory {
     fn new() -> Self {
-        let path=std::env::temp_dir().join(format!("wowtype-reading-v6-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        let path=std::env::temp_dir().join(format!("wowtype-reading-store-v6-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         std::fs::create_dir_all(&path).unwrap();Self(path)
     }
 }
