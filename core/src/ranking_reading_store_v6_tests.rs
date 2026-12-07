@@ -188,9 +188,11 @@ fn real_stores_merge_reading_deltas_peer_undo_and_restart_exactly_once(){
 #[test]
 fn real_v2_migration_preserves_exact_canonical_bytes_and_legacy_counts(){
     let directory=Directory::new();let before=seed_v2(&directory.0);let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);store.wait().unwrap();
-    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);let state=read_state(&directory.0).unwrap();assert_eq!(state.snapshot.personal_picks["行"],7);assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","xing"),1);assert_eq!(value(&state)["version"],json!(3));
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),before);
+    let state=read_state(&directory.0).unwrap();assert_eq!(state.snapshot.personal_picks["行"],7);assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","xing"),1);assert_eq!(value(&state)["version"],json!(3));
     let previous:Value=serde_json::from_slice(&before).unwrap();assert_eq!(previous["version"],json!(2));assert_eq!(previous["snapshot"]["personal_picks"],json!([["行",7]]));
-    assert!(store.undo(1));store.wait().unwrap();let state=read_state(&directory.0).unwrap();assert!(state.snapshot.reading_picks.is_empty());assert_eq!(state.snapshot.personal_picks["行"],7);assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);
+    assert!(store.undo(1));store.wait().unwrap();let state=read_state(&directory.0).unwrap();assert!(state.snapshot.reading_picks.is_empty());assert_eq!(state.snapshot.personal_picks["行"],7);
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),before);
 }
 
 #[test]
@@ -213,8 +215,9 @@ fn real_existing_directory_or_corrupt_backup_fails_closed(){
 
 #[test]
 fn real_existing_valid_backup_is_never_overwritten(){
-    let directory=Directory::new();seed_v2(&directory.0);let earlier=State::default().encode().unwrap();std::fs::write(directory.0.join(PRE_READING_BACKUP),&earlier).unwrap();
-    let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);store.wait().unwrap();assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),earlier);
+    let directory=Directory::new();let before=seed_v2(&directory.0);let earlier=State::default().encode().unwrap();std::fs::write(directory.0.join(PRE_READING_BACKUP),&earlier).unwrap();
+    let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);store.wait().unwrap();
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),earlier);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),before);
 }
 
 #[test]
@@ -225,7 +228,84 @@ fn real_canonical_failure_after_backup_keeps_receipt_retry_idempotent(){
 }
 
 #[test]
+fn real_failed_publish_then_leased_v2_commit_refreshes_latest_preimage(){
+    let directory=Directory::new();let first=seed_v2(&directory.0);
+    // Reserve a distinct real lease before the v3 store starts. This actor uses
+    // only v2 PersonalPick events; the saved-old-binary IPC test lives elsewhere.
+    let old=acquire_actor(&directory.0).unwrap();
+    let temporary=directory.0.join(format!(".{CANONICAL}.learning.tmp"));std::fs::create_dir(&temporary).unwrap();
+    let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);
+    assert!(store.wait().is_err());assert!(!store.shared.lock().events.is_empty());
+    assert_eq!(std::fs::read(directory.0.join(CANONICAL)).unwrap(),first);
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),first);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),first);
+    let latest={
+        // Serialize the v2 B commit ahead of any background v3 retry, not a
+        // timing sleep. Both actors continue to use the same product lock.
+        let _lock=FileLock::open(&directory.0.join("learning.lock"),false).unwrap();
+        let mut state=read_state(&directory.0).unwrap();assert!(!state.reading_format);assert_eq!(value(&state)["version"],json!(2));
+        state.apply(old.slot,old.epoch,&[Event{sequence:1,operation:Operation::Change(Change::PersonalPick{word:"行".into(),at_ms:2,undo:false})}]).unwrap();
+        state.generation=state.generation.checked_add(1).unwrap();
+        let mut bytes=b"\n ".to_vec();bytes.extend(state.encode().unwrap());bytes.push(b'\n');
+        std::fs::remove_dir(&temporary).unwrap();atomic_write(&directory.0.join(CANONICAL),&bytes).unwrap();
+        assert_eq!(read_state(&directory.0).unwrap().snapshot.personal_picks["行"],8);
+        assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),first);bytes
+    };
+    assert_ne!(first,latest);flush_after_repair(&store);store.wait().unwrap();
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),first);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),latest);
+    let state=read_state(&directory.0).unwrap();assert_eq!(value(&state)["version"],json!(3));assert_eq!(state.snapshot.personal_picks["行"],8);assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","xing"),1);
+    assert_eq!(state.receipts[old.slot].through,1);assert!(store.shared.lock().events.is_empty());
+    assert!(store.undo(1));store.wait().unwrap();let state=read_state(&directory.0).unwrap();assert_eq!(state.snapshot.personal_picks["行"],8);assert!(state.snapshot.reading_picks.is_empty());
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),first);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),latest);
+    let backups=std::fs::read_dir(&directory.0).unwrap().filter_map(|entry|entry.ok()).filter(|entry|entry.file_name().to_string_lossy().starts_with("learning.before-reading-frequency")).count();assert_eq!(backups,2);
+}
+
+#[test]
+fn real_latest_write_failure_preserves_previous_backup_and_pending_delta(){
+    let directory=Directory::new();let before=seed_v2(&directory.0);let older=State::default().encode().unwrap();
+    std::fs::write(directory.0.join(PRE_READING_BACKUP),&before).unwrap();std::fs::write(directory.0.join(PRE_READING_LATEST_BACKUP),&older).unwrap();
+    let temporary=directory.0.join(format!(".{PRE_READING_LATEST_BACKUP}.learning.tmp"));std::fs::create_dir(&temporary).unwrap();
+    let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);
+    assert!(store.wait().is_err());assert!(!store.shared.lock().events.is_empty());assert_eq!(std::fs::read(directory.0.join(CANONICAL)).unwrap(),before);
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),older);
+    std::fs::remove_dir(temporary).unwrap();flush_after_repair(&store);store.wait().unwrap();assert_eq!(personal_readings::count(&read_state(&directory.0).unwrap().snapshot.reading_picks,"行","xing"),1);
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),before);
+}
+
+#[test]
+fn real_matching_latest_still_requires_successful_atomic_write(){
+    let directory=Directory::new();let before=seed_v2(&directory.0);std::fs::write(directory.0.join(PRE_READING_BACKUP),&before).unwrap();std::fs::write(directory.0.join(PRE_READING_LATEST_BACKUP),&before).unwrap();
+    let temporary=directory.0.join(format!(".{PRE_READING_LATEST_BACKUP}.learning.tmp"));std::fs::create_dir(&temporary).unwrap();
+    let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);assert!(store.wait().is_err());assert_eq!(std::fs::read(directory.0.join(CANONICAL)).unwrap(),before);assert!(!store.shared.lock().events.is_empty());
+    std::fs::remove_dir(temporary).unwrap();flush_after_repair(&store);assert_eq!(personal_readings::count(&read_state(&directory.0).unwrap().snapshot.reading_picks,"行","xing"),1);
+}
+
+#[test]
+fn real_latest_directory_corruption_oversize_or_v3_fails_closed_before_writes(){
+    for kind in 0..4{
+        let directory=Directory::new();let before=seed_v2(&directory.0);let latest=directory.0.join(PRE_READING_LATEST_BACKUP);
+        let invalid_v3=serde_json::to_vec(&v3()).unwrap();
+        match kind{0=>std::fs::create_dir(&latest).unwrap(),1=>std::fs::write(&latest,b"{broken").unwrap(),2=>File::create(&latest).unwrap().set_len((MAX_BYTES+1)as u64).unwrap(),_=>std::fs::write(&latest,&invalid_v3).unwrap()}
+        let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);assert!(store.wait().is_err());
+        assert_eq!(std::fs::read(directory.0.join(CANONICAL)).unwrap(),before);assert!(!store.shared.lock().events.is_empty());assert!(!directory.0.join(PRE_READING_BACKUP).exists());
+        match kind{0=>{assert!(latest.is_dir());std::fs::remove_dir(&latest).unwrap();},1=>{assert_eq!(std::fs::read(&latest).unwrap(),b"{broken");std::fs::remove_file(&latest).unwrap();},2=>{assert_eq!(std::fs::metadata(&latest).unwrap().len(),(MAX_BYTES+1)as u64);std::fs::remove_file(&latest).unwrap();},_=>{assert_eq!(std::fs::read(&latest).unwrap(),invalid_v3);std::fs::remove_file(&latest).unwrap();}}
+        flush_after_repair(&store);store.wait().unwrap();assert_eq!(personal_readings::count(&read_state(&directory.0).unwrap().snapshot.reading_picks,"行","xing"),1);
+        assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),before);assert_eq!(std::fs::read(&latest).unwrap(),before);
+    }
+}
+
+#[test]
+fn pre_reading_backup_rejects_invalid_source_before_creating_files(){
+    let directory=Directory::new();
+    for bytes in [b"{broken".to_vec(),serde_json::to_vec(&v3()).unwrap()]{
+        assert!(preserve_pre_reading_backup(&directory.0,&bytes).is_err());assert!(!directory.0.join(PRE_READING_BACKUP).exists());assert!(!directory.0.join(PRE_READING_LATEST_BACKUP).exists());
+    }
+}
+
+#[test]
 fn malformed_canonical_never_uses_valid_backup_or_legacy(){
-    let directory=Directory::new();std::fs::write(directory.0.join(PRE_READING_BACKUP),State::default().encode().unwrap()).unwrap();std::fs::write(directory.0.join("user.tsv"),"ni\t呢\t8000\n").unwrap();std::fs::write(directory.0.join(CANONICAL),b"{broken").unwrap();
+    let directory=Directory::new();let backup=State::default().encode().unwrap();
+    std::fs::write(directory.0.join(PRE_READING_BACKUP),&backup).unwrap();std::fs::write(directory.0.join(PRE_READING_LATEST_BACKUP),&backup).unwrap();
+    std::fs::write(directory.0.join("user.tsv"),"ni\t呢\t8000\n").unwrap();std::fs::write(directory.0.join(CANONICAL),b"{broken").unwrap();
     assert!(read_state(&directory.0).is_err());let store=LearningStore::default();store.start(&directory.0).unwrap();store.change(1,reading_change("行","xing",1),3.0);assert!(store.wait().is_err());assert_eq!(std::fs::read(directory.0.join(CANONICAL)).unwrap(),b"{broken");assert!(!store.shared.lock().events.is_empty());
+    assert_eq!(std::fs::read(directory.0.join(PRE_READING_BACKUP)).unwrap(),backup);assert_eq!(std::fs::read(directory.0.join(PRE_READING_LATEST_BACKUP)).unwrap(),backup);
 }

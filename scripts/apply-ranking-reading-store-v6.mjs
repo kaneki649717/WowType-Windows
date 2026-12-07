@@ -12,7 +12,7 @@ edit('core/src/learn.rs', s => {
 
 edit('core/src/learning_store.rs', s => {
   s.replace('use crate::{personal_picks, HistoryEntry};', 'use crate::{personal_picks, personal_readings, HistoryEntry};');
-  s.replace('const PRE_FREQUENCY_BACKUP: &str = "learning.before-frequency.json";', 'const PRE_FREQUENCY_BACKUP: &str = "learning.before-frequency.json";\nconst PRE_READING_BACKUP: &str = "learning.before-reading-frequency.json";');
+  s.replace('const PRE_FREQUENCY_BACKUP: &str = "learning.before-frequency.json";', 'const PRE_FREQUENCY_BACKUP: &str = "learning.before-frequency.json";\nconst PRE_READING_BACKUP: &str = "learning.before-reading-frequency.json";\nconst PRE_READING_LATEST_BACKUP: &str = "learning.before-reading-frequency.latest.json";');
   s.replace('    pub(crate) personal_picks: personal_picks::Picks,', rust`    pub(crate) personal_picks: personal_picks::Picks,
     pub(crate) reading_picks: personal_readings::Readings,
     /// Derived evidence only; imported automatic=false TSV rows have no stamp.
@@ -28,7 +28,8 @@ edit('core/src/learning_store.rs', s => {
                 Some(match read_limited(&directory.join(CANONICAL))?{Some(bytes)=>bytes,None=>state.encode()?})
             }else{None};`);
   s.replace(rust`            if changed && state.frequency_format {if let Some(previous)=previous{atomic_write(&backup,&previous)?;}}`, rust`            if changed && state.frequency_format {if let Some(previous)=previous{atomic_write(&backup,&previous)?;}}
-            // A backup error must precede canonical publication and acknowledgment.
+            // First-attempt and current-attempt preimages precede publication and
+            // acknowledgment. A failed attempt may be followed by an old v2 writer.
             if changed && state.reading_format {if let Some(previous)=reading_previous{preserve_pre_reading_backup(&directory,&previous)?;}}`);
 
   s.replace(rust`                            if let Change::UserWord{word,..}=change {if let Some(user)=self.snapshot.user.get_mut(&word){user.automatic=original.user_automatic;}}`, rust`                            if let Change::UserWord{word,..}=change {
@@ -167,24 +168,38 @@ edit('core/src/learning_store.rs', s => {
             if readings.insert(pinyin.to_owned(),count).is_some()||readings.len()>personal_readings::MAX_WORD_READINGS{bail!("累计读音选词重复或超过单词容量");}
         }
     }else if v.get("reading_picks").is_some(){bail!("旧版本不得包含读音选词记录");}`);
-  s.replace('fn atomic_write(path:&Path,data:&[u8])->Result<()>{', rust`/// Called only under learning.lock, before the first format-3 publication.
-fn preserve_pre_reading_backup(directory:&Path,previous:&[u8])->Result<()>{
-    let path=directory.join(PRE_READING_BACKUP);
-    match std::fs::symlink_metadata(&path){
+  s.replace('fn atomic_write(path:&Path,data:&[u8])->Result<()>{', rust`fn validate_pre_reading_bytes(bytes:&[u8])->Result<()>{
+    if bytes.len()>MAX_BYTES{bail!("读音迁移备份超过32MiB，原权威文件未覆盖");}
+    let backup=State::decode(bytes).context("读音迁移备份不是完整有效的旧学习状态")?;
+    if backup.reading_format{bail!("读音迁移备份不是迁移前格式");}
+    Ok(())
+}
+fn read_pre_reading_backup(path:&Path)->Result<Option<Vec<u8>>>{
+    match std::fs::symlink_metadata(path){
         Ok(metadata)=>{
             if !metadata.file_type().is_file(){bail!("读音迁移备份不是普通文件，原权威文件未覆盖");}
-            let bytes=read_limited(&path)?.context("读音迁移备份在读取前消失")?;
-            let backup=State::decode(&bytes).context("现有读音迁移备份损坏，原权威文件未覆盖")?;
-            if backup.reading_format{bail!("读音迁移备份不是迁移前格式");}
-            Ok(()) // Never overwrite an existing valid pre-reading backup.
+            let bytes=read_limited(path)?.context("读音迁移备份在读取前消失")?;
+            validate_pre_reading_bytes(&bytes)?;Ok(Some(bytes))
         }
-        Err(error)if error.kind()==std::io::ErrorKind::NotFound=>{
-            let backup=State::decode(previous).context("迁移前学习状态无效")?;
-            if backup.reading_format{bail!("读音迁移备份源已经是新格式");}
-            atomic_write(&path,previous)
-        }
+        Err(error)if error.kind()==std::io::ErrorKind::NotFound=>Ok(None),
         Err(error)=>Err(error).context("检查读音迁移备份"),
     }
+}
+/// Called only under learning.lock before each pre-v3 -> v3 publication attempt.
+/// The first file is immutable; latest is the exact current canonical preimage,
+/// including any v2 commit made after an earlier failed publication. Neither is
+/// an alternate authority or a fallback for a damaged canonical file.
+fn preserve_pre_reading_backup(directory:&Path,previous:&[u8])->Result<()>{
+    validate_pre_reading_bytes(previous)?;
+    let first=directory.join(PRE_READING_BACKUP);let latest=directory.join(PRE_READING_LATEST_BACKUP);
+    // Validate both existing files before writing either. A damaged latest is
+    // not silently repaired, even when the current preimage is otherwise valid.
+    let first_exists=read_pre_reading_backup(&first)?.is_some();
+    read_pre_reading_backup(&latest)?;
+    if !first_exists{atomic_write(&first,previous)?;}
+    // Always perform the atomic write so a latest write failure cannot publish
+    // or acknowledge the event merely because its previous contents matched.
+    atomic_write(&latest,previous)
 }
 fn atomic_write(path:&Path,data:&[u8])->Result<()>{`);
   s.replace('#[cfg(test)]\nmod tests {', '#[cfg(test)]\n#[path = "ranking_reading_store_v6_tests.rs"]\nmod ranking_reading_store_v6_tests;\n\n#[cfg(test)]\nmod tests {');
