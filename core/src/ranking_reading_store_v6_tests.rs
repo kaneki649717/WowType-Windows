@@ -112,6 +112,38 @@ fn legacy_undo_and_reading_undo_remain_separate_authorities(){
 }
 
 #[test]
+fn metadata_undo_uses_matching_peer_readings_and_preserves_manual_rows(){
+    let mut state=State::default();let at=crate::now_ms();
+    state.apply(0,1,&[
+        pick(1,"行","xing",at),Event{sequence:2,operation:Operation::Pinyin("行".into(),"xing".into(),1.0,false,at)},
+        pick(3,"行","hang",at),Event{sequence:4,operation:Operation::Pinyin("行".into(),"hang".into(),1.0,false,at)},
+    ]).unwrap();
+    assert_eq!(state.snapshot.user["行"].pinyin,"hang");assert_eq!(state.snapshot.user["行"].frequency,1000.0);
+    state.apply(1,1,&[pick(1,"行","xing",at)]).unwrap();
+    state.apply(0,1,&[Event{sequence:5,operation:Operation::Undo(4)}]).unwrap();
+    assert_eq!(state.snapshot.user["行"].pinyin,"xing");assert!(state.snapshot.user["行"].automatic);assert_eq!(state.snapshot.user["行"].frequency,2000.0);
+    state.apply(0,1,&[Event{sequence:6,operation:Operation::Undo(1)}]).unwrap();assert_eq!(state.snapshot.user["行"].frequency,1000.0);
+    state.apply(1,1,&[Event{sequence:2,operation:Operation::Undo(1)}]).unwrap();
+    assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","xing"),0);assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","hang"),1);assert_eq!(state.snapshot.user["行"].frequency,0.0);
+    let mut state=State::decode(&state.encode().unwrap()).unwrap();assert_eq!(state.snapshot.user["行"].frequency,0.0);
+    state.apply(2,1,&[Event{sequence:1,operation:Operation::PutUser("行".into(),"xing".into(),7777.0)}]).unwrap();
+    state.apply(0,1,&[Event{sequence:7,operation:Operation::Undo(2)}]).unwrap();
+    state.apply(2,1,&[pick(2,"行","xing",at),Event{sequence:3,operation:Operation::Undo(2)}]).unwrap();
+    assert_eq!(state.snapshot.user["行"].pinyin,"xing");assert!(!state.snapshot.user["行"].automatic);assert_eq!(state.snapshot.user["行"].frequency,7777.0);assert!(state.snapshot.manual_words.contains("行"));
+}
+
+#[test]
+fn metadata_undo_restores_import_false_without_minting_manual_evidence(){
+    let mut state=State::default();state.frequency_format=true;
+    state.snapshot.user.insert("行".into(),UserWord{pinyin:"xing".into(),frequency:9000.0,automatic:false});
+    state.apply(0,1,&[pick(1,"行","hang",1),Event{sequence:2,operation:Operation::Pinyin("行".into(),"hang".into(),1.0,false,1)}]).unwrap();
+    state.apply(1,1,&[pick(1,"行","xing",1)]).unwrap();
+    state.apply(0,1,&[Event{sequence:3,operation:Operation::Undo(2)}]).unwrap();
+    assert_eq!(state.snapshot.user["行"].pinyin,"xing");assert!(!state.snapshot.user["行"].automatic);assert_eq!(state.snapshot.user["行"].frequency,9000.0);assert!(state.snapshot.manual_words.is_empty());
+    assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","xing"),1);assert_eq!(personal_readings::count(&state.snapshot.reading_picks,"行","hang"),1);
+}
+
+#[test]
 fn forget_blocks_late_deltas_and_clears_stale_reading_undo(){
     let mut state=State::default();state.apply(0,1,&[pick(1,"行","xing",10)]).unwrap();
     state.apply(1,1,&[Event{sequence:1,operation:Operation::Forget("行".into(),20)}]).unwrap();

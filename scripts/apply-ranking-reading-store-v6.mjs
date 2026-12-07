@@ -31,6 +31,13 @@ edit('core/src/learning_store.rs', s => {
             // A backup error must precede canonical publication and acknowledgment.
             if changed && state.reading_format {if let Some(previous)=reading_previous{preserve_pre_reading_backup(&directory,&previous)?;}}`);
 
+  s.replace(rust`                            if let Change::UserWord{word,..}=change {if let Some(user)=self.snapshot.user.get_mut(&word){user.automatic=original.user_automatic;}}`, rust`                            if let Change::UserWord{word,..}=change {
+                                if let Some(user)=self.snapshot.user.get_mut(&word){user.automatic=original.user_automatic;}
+                                // Metadata before-values may predate peer picks of this
+                                // reading. Refresh only restored automatic rows; never a
+                                // genuine manual/imported false row or a stale undo target.
+                                self.refresh_auto_frequency(&word);
+                            }`);
   s.replace(rust`                Operation::Pinyin(word,pinyin,threshold,composed,at)=>{
                     let heat=self.snapshot.words.get(word).map_or(0.0,|e|e.count);
                     let forgotten=private_history_word(word)||self.snapshot.forgotten.get(word).is_some_and(|cutoff|*at<=*cutoff);
@@ -81,8 +88,12 @@ edit('core/src/learning_store.rs', s => {
         self.snapshot.manual_words=self.snapshot.user.keys().filter(|word|self.is_manual_word(word)).cloned().collect();
     }
     fn auto_frequency(&self,word:&str,pinyin:&str)->f64{
-        let count=if self.reading_format || self.snapshot.reading_picks.contains_key(word){personal_readings::count(&self.snapshot.reading_picks,word,pinyin)as f64}else{self.snapshot.words.get(word).map_or(0.0,|entry|entry.count)};
-        (count.round().max(1.0)*1000.0).min(50_000.0)
+        if self.reading_format || self.snapshot.reading_picks.contains_key(word){
+            // Zero matching picks is zero attributed authority, not a free pick.
+            (personal_readings::count(&self.snapshot.reading_picks,word,pinyin)as f64*1000.0).min(50_000.0)
+        }else{
+            (self.snapshot.words.get(word).map_or(0.0,|entry|entry.count).round().max(1.0)*1000.0).min(50_000.0)
+        }
     }
     fn refresh_auto_frequency(&mut self,word:&str){
         let frequency=self.snapshot.user.get(word).filter(|user|user.automatic).map(|user|self.auto_frequency(word,&user.pinyin));
