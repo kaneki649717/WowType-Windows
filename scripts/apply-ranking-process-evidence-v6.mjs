@@ -6,4 +6,15 @@ if (mode !== '--fixes-only') {
   edit('core/src/ranking_compat_v6_tests.rs', s => {
     s.replace('mod counters;\n', 'mod counters;\n#[path = "ranking_process_v6_tests.rs"]\nmod processes;\n');
   });
+  edit('core/src/ranking_process_v6_tests.rs', s => {
+    s.replace('    let make = || { let e = fixture(false); start(&e, &dir.0); e };', `    let count = |pinyin: &str| -> u64 {
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("learning.v1.json")).unwrap()).unwrap();
+        value["snapshot"]["reading_picks"].as_array().unwrap().iter().find(|r| r[0] == "呢" && r[1] == pinyin).and_then(|r| r[2].as_u64()).unwrap_or(0)
+    };
+    let make = || { let e = fixture(false); start(&e, &dir.0); e };`);
+    s.replace('e.personal_reading_count_v6("呢", "ni")', 'count("ni")');
+    s.replace('e.personal_reading_count_v6("呢", "ne")', 'count("ne")');
+    s.replace('restored.personal_reading_count_v6("呢", "ni")', 'count("ni")');
+    s.replace('restored.personal_reading_count_v6("呢", "ne")', 'count("ne")');
+  });
 }
