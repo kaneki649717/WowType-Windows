@@ -48,6 +48,24 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
 };
+// This affects only the observer's calling thread; no process or target DPI mutation.
+class ThreadDpiScope {
+    DPI_AWARENESS_CONTEXT previous_ = nullptr;
+    bool verified_ = false;
+public:
+    DWORD error = ERROR_SUCCESS;
+    ThreadDpiScope() {
+        previous_ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (!previous_) { error = GetLastError(); return; }
+        verified_ = AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+                                                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE;
+        if (!verified_) error = ERROR_INVALID_STATE;
+    }
+    ~ThreadDpiScope() { if (previous_) SetThreadDpiAwarenessContext(previous_); }
+    bool ok() const { return previous_ && verified_; }
+    ThreadDpiScope(const ThreadDpiScope&) = delete;
+    ThreadDpiScope& operator=(const ThreadDpiScope&) = delete;
+};
 struct Options { DWORD pid = 0; unsigned seconds = 12; bool acknowledge = false; bool selfTest = false; };
 bool decimal(const wchar_t* text, uint64_t maximum, uint64_t& out) {
     if (!text || !*text) return false;
@@ -186,6 +204,7 @@ struct Snapshot {
     Phase phase = Phase::Initial;
     uint64_t tick = 0, hwnd = 0, owner = 0, focus = 0;
     DWORD event = 0, thread = 0, ownerPid = 0;
+    UINT dpi = 0;
     LONG object = 0, child = 0;
     bool valid = false, consistent = false, visible = false, enabled = false, rectOk = false, onMonitor = false;
     bool layered = false, alphaKnown = false, alphaOk = false, guiOk = false, foregroundTarget = false;
@@ -202,6 +221,7 @@ Snapshot observe(HWND window, const Identity& id, Phase phase, DWORD event = 0, 
     s.event = event; s.object = object; s.child = child;
     if (!candidate(window, id)) return s;
     s.valid = true;
+    s.dpi = GetDpiForWindow(window);
     DWORD pid = 0; s.thread = GetWindowThreadProcessId(window, &pid);
     const HWND owner = GetWindow(window, GW_OWNER); s.owner = number(owner);
     if (owner) GetWindowThreadProcessId(owner, &s.ownerPid);
@@ -251,7 +271,7 @@ std::string snapshotJson(const Snapshot& s, uint64_t start) {
     std::ostringstream o;
     o << "{\"phase\":\"" << phaseName(s.phase) << "\",\"elapsed_ms\":" << (s.tick >= start ? s.tick - start : 0)
       << ",\"hwnd\":" << s.hwnd << ",\"event\":" << s.event << ",\"object\":" << s.object << ",\"child\":" << s.child
-      << ",\"valid\":" << s.valid << ",\"consistent\":" << s.consistent << ",\"thread\":" << s.thread
+      << ",\"valid\":" << s.valid << ",\"consistent\":" << s.consistent << ",\"thread\":" << s.thread << ",\"dpi\":" << s.dpi
       << ",\"owner\":" << s.owner << ",\"owner_pid\":" << s.ownerPid << ",\"focus_target_hwnd\":" << s.focus
       << ",\"gui_ok\":" << s.guiOk << ",\"foreground_target\":" << s.foregroundTarget
       << ",\"visible\":" << s.visible << ",\"enabled\":" << s.enabled << ",\"rect_ok\":" << s.rectOk
@@ -352,6 +372,8 @@ void emitError(const char* result, DWORD error) {
 int runObserver(const Options& options) {
     Identity identity;
     if (!identity.open(options.pid, false)) { emitError("IDENTITY_BLOCKED", identity.error); return 20; }
+    ThreadDpiScope physicalDpi;
+    if (!physicalDpi.ok()) { emitError("DPI_CONTEXT_BLOCKED", physicalDpi.error); return 20; }
     // Remain on our existing desktop. Do not open, switch, or attach another one.
     // A normal user launch is required; absent shell on this desktop is a block.
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { emitError("DESKTOP_BLOCKED", ERROR_ACCESS_DENIED); return 20; }
@@ -389,6 +411,7 @@ int runObserver(const Options& options) {
     o << "{\"schema\":1,\"result\":\"" << result << "\",\"target_pid\":" << identity.pid
       << ",\"target_session\":" << identity.session << ",\"target_creation_filetime\":" << identity.creation
       << ",\"duration_limit_ms\":" << options.seconds * 1000 << ",\"elapsed_ms\":" << GetTickCount64() - s.start
+      << ",\"coordinate_context\":\"PER_MONITOR_AWARE_V2_PHYSICAL\""
       << ",\"candidate_ever_seen\":" << !s.windows.empty() << ",\"route\":\"ROUTE_UNKNOWN\",\"pixels\":\"NOT_OBSERVED\""
       << ",\"hit_test_meaning\":\"NOT_PIXEL_OR_BAND_PROOF\",\"events_received\":" << s.received
       << ",\"records_dropped\":" << s.dropped << ",\"noncandidate_events_or_windows_rejected\":" << s.rejected
@@ -436,6 +459,14 @@ int selfTests() {
         !budget.permits(99, true, 0) && !budget.permits(99, false, kMaxRecords), "TIME_CANCEL_CAPACITY_GATES");
     InterlockedExchange(&gCancelled, 0); cancelHandler(CTRL_C_EVENT);
     t.check(cancelled(), "CTRL_C_CANCELLATION_FLAG"); InterlockedExchange(&gCancelled, 0);
+    const auto originalDpi = GetThreadDpiAwarenessContext();
+    {
+        ThreadDpiScope scope;
+        t.check(scope.ok() && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), "CURRENT_THREAD_PER_MONITOR_V2_VERIFIED");
+    }
+    t.check(AreDpiAwarenessContextsEqual(originalDpi, GetThreadDpiAwarenessContext()) != FALSE, "CURRENT_THREAD_DPI_SCOPE_RESTORED");
+    ThreadDpiScope physicalDpi;
     Snapshot extreme; extreme.tick = 10; extreme.hwnd = std::numeric_limits<uint64_t>::max();
     extreme.rect.left = std::numeric_limits<LONG>::min(); extreme.rect.right = std::numeric_limits<LONG>::max();
     const std::string serialized = snapshotJson(extreme, 20);
@@ -452,7 +483,8 @@ int selfTests() {
     const ATOM atom = RegisterClassExW(&wc);
     t.check(atom != 0, "SELF_OWNED_WINDOW_CLASS");
     HWND window = nullptr;
-    if (atom && opened) window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+    UINT testedDpi = 0;
+    if (atom && opened && physicalDpi.ok()) window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         kSelfClass, L"", WS_POPUP, 40, 40, 120, 80, nullptr, nullptr, wc.hInstance, nullptr);
     t.check(window != nullptr, "SELF_OWNED_WINDOW_CREATED");
     if (window) {
@@ -460,8 +492,19 @@ int selfTests() {
         const bool alphaSet = SetLayeredWindowAttributes(window, 0, 77, LWA_ALPHA) != FALSE;
         ShowWindow(window, SW_SHOWNOACTIVATE);
         const auto shown = observe(window, id, Phase::SelfTest);
+        testedDpi = shown.dpi;
         t.check(alphaSet && shown.valid && shown.consistent && shown.visible && shown.rectOk &&
             shown.rect.right > shown.rect.left && shown.alphaKnown && shown.alpha == 77, "SELF_OWNED_VISIBLE_AND_ALPHA_METADATA");
+        POINT origin{}, mapped{}; RECT client{};
+        const bool toScreen = ClientToScreen(window, &origin) != FALSE;
+        SetLastError(ERROR_SUCCESS);
+        const int mapping = MapWindowPoints(window, nullptr, &mapped, 1);
+        const bool mapOk = mapping != 0 || GetLastError() == ERROR_SUCCESS;
+        const bool sameOrigin = origin.x == shown.rect.left && origin.y == shown.rect.top && mapped.x == origin.x && mapped.y == origin.y;
+        const bool toClient = ScreenToClient(window, &origin) != FALSE;
+        t.check(testedDpi != 0 && toScreen && mapOk && sameOrigin && toClient && origin.x == 0 && origin.y == 0 &&
+            GetClientRect(window, &client) && client.right == shown.rect.right - shown.rect.left &&
+            client.bottom == shown.rect.bottom - shown.rect.top, "SELF_OWNED_PHYSICAL_COORDINATE_ROUNDTRIP_AT_RECORDED_DPI");
         ShowWindow(window, SW_HIDE);
         const auto hidden = observe(window, id, Phase::SelfTest);
         t.check(hidden.valid && !hidden.visible, "SELF_OWNED_HIDDEN_METADATA");
@@ -476,7 +519,8 @@ int selfTests() {
     if (atom) UnregisterClassW(kSelfClass, wc.hInstance);
     std::ostringstream o;
     o << "{\"schema\":1,\"result\":\"" << (t.failed ? "SELF_TEST_FAIL" : "SELF_TEST_PASS")
-      << "\",\"scope\":\"CURRENT_PID_OWNED_WINDOWS_ONLY\",\"SearchHost\":\"NOT_TESTED\",\"pixels\":\"NOT_OBSERVED\",\"failed\":" << t.failed << ",\"tests\":[";
+      << "\",\"scope\":\"CURRENT_PID_OWNED_WINDOWS_ONLY\",\"SearchHost\":\"NOT_TESTED\",\"pixels\":\"NOT_OBSERVED\",\"tested_dpi\":" << testedDpi
+      << ",\"failed\":" << t.failed << ",\"tests\":[";
     for (size_t i = 0; i < t.values.size(); ++i) { if (i) o << ','; o << "{\"name\":\"" << t.values[i].first << "\",\"pass\":" << t.values[i].second << '}'; }
     o << "],\"serialization_fixture\":" << serialized << '}';
     std::puts(o.str().c_str());
