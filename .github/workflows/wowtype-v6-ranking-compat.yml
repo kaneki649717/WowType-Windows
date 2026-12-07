@@ -19,10 +19,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       CARGO_BUILD_JOBS: 2
-      XDG_DATA_HOME: ${{ runner.temp }}/ranking-compat-data
-      XDG_CACHE_HOME: ${{ runner.temp }}/ranking-compat-cache
-      WOWTYPE_DATA_DIR: ${{ runner.temp }}/ranking-compat-data
-      WOWTYPE_V6_LEGACY_STORE: ${{ runner.temp }}/ranking-old-product-store
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -33,6 +29,7 @@ jobs:
           set -euo pipefail
           mkdir -p build/ranking-compat-evidence
           printf '%s\n' "$GITHUB_SHA" | tee build/ranking-compat-evidence/source-sha.txt
+          printf 'XDG_DATA_HOME=%s\nXDG_CACHE_HOME=%s\nWOWTYPE_DATA_DIR=%s\nWOWTYPE_V6_LEGACY_STORE=%s\n' "$RUNNER_TEMP/ranking-compat-data" "$RUNNER_TEMP/ranking-compat-cache" "$RUNNER_TEMP/ranking-compat-data" "$RUNNER_TEMP/ranking-old-product-store" >> "$GITHUB_ENV"
           bash scripts/prepare-final-v5.sh
           node --check scripts/apply-ranking-compat-v6.mjs
           node scripts/apply-ranking-compat-v6.mjs --tests-only
