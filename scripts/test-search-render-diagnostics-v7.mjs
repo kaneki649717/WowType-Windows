@@ -23,9 +23,7 @@ if (mode === 'baseline') {
   assert(source.includes('if (revealing && !diagnosticPaint(1) && !diagnosticPaint(2))'));
   assert(source.includes('search_render_diagnostic_runtime_v7.h'));
 }
-// Lexical masking only locates braces: every extracted function byte remains
-// verbatim production, with SHA and original #line. Comments/strings cannot
-// create a false function/brace match. This is not a hand-copied paint model.
+// Mask only for brace location. Extracted function bytes remain verbatim.
 function mask(text) {
   const out = text.split('');
   const blank = (a,b) => { for (let n=a;n<b;++n) if(out[n] !== '\n') out[n]=' '; };
@@ -47,25 +45,40 @@ const masked = mask(source);
 const functions = ['ensureResources', 'paint', 'hide', 'updateAnimation'];
 if(mode === 'instrumented') functions.unshift('searchDiagnosticState');
 const extracted = functions.map(name => {
-  const re = new RegExp('^(?:bool|void|uint32_t) CandidateWindow::'+name+'\\(', 'gm');
-  const matches = [...masked.matchAll(re)];assert.equal(matches.length,1,name);
-  const start=matches[0].index;const open=masked.indexOf('{',start);assert(open>start);
+  const matches = [...masked.matchAll(new RegExp('^(?:bool|void|uint32_t) CandidateWindow::'+name+'\\(', 'gm'))];
+  assert.equal(matches.length,1,name);
+  const start=matches[0].index,open=masked.indexOf('{',start);assert(open>start);
   let depth=1,end=open+1;
   for(;end<masked.length&&depth;++end){if(masked[end]==='{')++depth;if(masked[end]==='}')--depth;}
   assert.equal(depth,0);const text=source.slice(start,end);
   return {name,text,line:source.slice(0,start).split('\n').length,sha256:sha(text)};
 });
-const ownerStart = mode === 'baseline' ? '    HWND viewWindow = nullptr;\n' : '    HWND viewWindow = nullptr;\n';
-const start = service.indexOf(ownerStart);assert(start>=0&&service.indexOf(ownerStart,start+1)===-1);
-const end = service.indexOf('    result.layoutUnavailable = !result.valid && layoutMayRecover;',start);assert(end>start);
+// The service contains other legitimate viewWindow locals. Select the UNIQUE
+// full production GetWnd/fallback/current/root sequence, not an arbitrary first
+// local declaration and not a weakened uniqueness check.
+const baselineOwner = `    HWND viewWindow = nullptr;
+    if (result.view && FAILED(result.view->GetWnd(&viewWindow))) viewWindow = nullptr;
+    if (!viewWindow) viewWindow = GetFocus();
+    if (!popupCurrent(*request)) return;
+    result.owner = viewWindow ? GetAncestor(viewWindow, GA_ROOT) : nullptr;`;
+const instrumentedOwnerStart = `    HWND viewWindow = nullptr;
+    uint32_t diagnosticOwnerBits = result.view ? searchdiag::HasView : 0u;
+    uint32_t diagnosticOwnerSource = 0;
+    if (result.view) {`;
+const ownerStart = mode === 'baseline' ? baselineOwner : instrumentedOwnerStart;
+const start = service.indexOf(ownerStart);
+assert(start>=0&&service.indexOf(ownerStart,start+1)===-1,'unique full owner-selection anchor');
+const ending = '    result.layoutUnavailable = !result.valid && layoutMayRecover;';
+const end = service.indexOf(ending,start);
+assert(end>start && end-start<4096,'bounded original owner block ending');
 const owner = service.slice(start,end);
 assert(owner.includes('GetWnd(&viewWindow)') && owner.includes('GetFocus()') && owner.includes('GetAncestor(viewWindow, GA_ROOT)'));
+if(mode === 'baseline') assert.equal(owner, baselineOwner+'\n');
 mkdirSync(out,{recursive:true});
 const inc = '// GENERATED VERBATIM PRODUCTION FUNCTIONS: '+mode+'\n'+extracted.map(f=>
  `// ${f.name} sha256=${f.sha256}\n#line ${f.line} "${sourcePath}"\n${f.text}\n`).join('\n');
 const ownerInc = '// GENERATED VERBATIM OWNER SELECTION: '+mode+'\n#line '+service.slice(0,start).split('\n').length+' "'+servicePath+'"\n'+owner;
-writeFileSync(out+'/'+mode+'.inc',inc);
-writeFileSync(out+'/'+mode+'-owner.inc',ownerInc);
+writeFileSync(out+'/'+mode+'.inc',inc);writeFileSync(out+'/'+mode+'-owner.inc',ownerInc);
 const evidence={mode,source:sourcePath,sourceSha256:sha(source),functions:extracted.map(({text,...v})=>v),
  service:servicePath,serviceSha256:sha(service),ownerSha256:sha(owner),generatedSha256:sha(inc),
  boundary:'REAL_PRODUCTION_FUNCTION_BYTES_REAL_SDK_SELF_OWNED_HWND_TYPED_COLLABORATOR_FACADES_CONTROLLED_CLOCK_AND_HRESULT_FAULT_SEAMS_NO_SEARCHHOST_NO_PIXEL_CLAIM'};
