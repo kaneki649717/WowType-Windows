@@ -4,6 +4,9 @@ set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."
 bash scripts/prepare-final-v6.sh
+# Capture the unmodified production functions BEFORE the diagnostic overlay.
+node scripts/test-search-render-lifecycle-v7.mjs
+node scripts/test-search-render-diagnostics-v7.mjs --baseline
 mkdir -p build/search-render-diagnostic-v7 build/final-evidence
 node --check scripts/apply-search-render-diagnostics-v7.mjs
 node --input-type=module <<'BUILD_ID'
@@ -28,6 +31,7 @@ BUILD_ID
 build_id=$(cat build/search-render-diagnostic-v7/build-id.txt)
 [[ "$build_id" =~ ^[0-9a-f]{64}$ ]]
 node scripts/apply-search-render-diagnostics-v7.mjs --build-id "$build_id"
+node scripts/test-search-render-diagnostics-v7.mjs --instrumented
 git diff --cached --check
 # Same source evidence is regenerated AFTER diagnostic materialization.
 git rev-parse HEAD > build/final-evidence/base-source-commit.txt
