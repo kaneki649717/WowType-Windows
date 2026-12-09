@@ -225,8 +225,7 @@ template<class T> Snapshot execute(const std::string& scenario, uint32_t attempt
     if constexpr (std::is_same_v<T, instrumented::CandidateWindow>) c.searchDiagnosticAttempt_ = attempt;
     if (scenario == "same-hwnd-hide") trace.onPosition = [&] { c.hide(); };
     if (scenario == "reentrant-attempt" || scenario == "reentrant-off-attempt") trace.onPosition = [&] {
-        // Explicitly CONTROLLED_NEW_SHOW_ATTEMPT_BOUNDARY, not original show().
-        // Same HWND inner production animation/draw executes, then outer resumes.
+        // CONTROLLED_NEW_SHOW_ATTEMPT_BOUNDARY, not the full original show().
         ::ShowWindow(c.hwnd_, SW_HIDE);
         if constexpr (std::is_same_v<T, instrumented::CandidateWindow>)
             c.searchDiagnosticAttempt_ = attempt && scenario == "reentrant-attempt" ? diag::runtime::beginShowAttempt() : 0;
@@ -318,9 +317,14 @@ void identity() {
 #include "search_render_diagnostics_v7_owner.inc"
 int wmain(int argc,wchar_t** argv) {
     using namespace fixture;
+    // The same fixed table drives discovery AND execution. No files/environment
+    // define cases, and --list-cases runs no diagnostic, API, or fixture action.
+    const std::vector<std::string> cases={"success","animation","target-denied","target-retry","brush-denied","enddraw-denied","resources-denied","clientrect-failed","destroyed-hwnd","timer-failed","position-failed","alpha-failed","ordinary","nested-ordinary","same-hwnd-hide","replace-hwnd","protocol","owner","reentrant-attempt","reentrant-off-attempt"};
+    if(argc==2&&!std::wcscmp(argv[1],L"--list-cases")) {
+        std::putchar('[');for(size_t n=0;n<cases.size();++n)std::printf("%s\"%s\"",n?",":"",cases[n].c_str());std::puts("]");return 0;
+    }
     if(argc!=3||std::wcscmp(argv[1],L"--case"))return 2;
     std::string scenario;for(const wchar_t* p=argv[2];*p;++p){if(*p>127)return 2;scenario.push_back(static_cast<char>(*p));}
-    const std::vector<std::string> cases={"success","animation","target-denied","target-retry","brush-denied","enddraw-denied","resources-denied","clientrect-failed","destroyed-hwnd","timer-failed","position-failed","alpha-failed","ordinary","nested-ordinary","same-hwnd-hide","replace-hwnd","protocol","owner","reentrant-attempt","reentrant-off-attempt"};
     if(std::find(cases.begin(),cases.end(),scenario)==cases.end())return 2;
     identity();
     if(scenario=="protocol")protocol();
@@ -346,7 +350,9 @@ int wmain(int argc,wchar_t** argv) {
         }
         UnregisterClassW(kClass,wc.hInstance);CoUninitialize();
     }
-    std::printf("{\"result\":\"%s\",\"case\":\"%s\",\"assertions\":%u,\"failures\":%u,\"production_functions\":\"VERBATIM_BASELINE_AND_INSTRUMENTED\",\"collaborators\":\"TYPED_FACADES_REAL_COM_SUCCESS_EXPLICIT_FAULT_SEAMS\",\"D2D\":\"SELF_OWNED_HWND_FORWARDED_NOT_SEARCHHOST\",\"SearchHost\":\"NOT_TESTED\",\"pixels\":\"NOT_OBSERVED\",\"product_fix\":0}\n",
-        failures?"SEARCH_RENDER_DIAGNOSTICS_FAIL":"SEARCH_RENDER_DIAGNOSTICS_PASS",scenario.c_str(),assertions,failures);
+    const unsigned ownerTest=scenario=="owner"?1u:0u;
+    const unsigned reentryTest=scenario=="reentrant-attempt"||scenario=="reentrant-off-attempt"?1u:0u;
+    std::printf("{\"result\":\"%s\",\"case\":\"%s\",\"assertions\":%u,\"failures\":%u,\"owner_fragment_fixture\":%u,\"controlled_reentry_boundary_fixture\":%u,\"production_functions\":\"VERBATIM_BASELINE_AND_INSTRUMENTED\",\"collaborators\":\"TYPED_FACADES_REAL_COM_SUCCESS_EXPLICIT_FAULT_SEAMS\",\"D2D\":\"SELF_OWNED_HWND_FORWARDED_NOT_SEARCHHOST\",\"SearchHost\":\"NOT_TESTED\",\"pixels\":\"NOT_OBSERVED\",\"product_fix\":0}\n",
+        failures?"SEARCH_RENDER_DIAGNOSTICS_FAIL":"SEARCH_RENDER_DIAGNOSTICS_PASS",scenario.c_str(),assertions,failures,ownerTest,reentryTest);
     return failures?1:0;
 }
