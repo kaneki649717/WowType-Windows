@@ -44,6 +44,9 @@ struct Handle {
 bool samePath(const std::wstring& a, const std::wstring& b) {
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
+bool allowedSearchPath(const std::wstring& actual, const std::wstring& systemWindows) {
+    return !systemWindows.empty() && samePath(actual, systemWindows + kSearchSuffix);
+}
 uint64_t ft(const FILETIME& value) { return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime; }
 uint64_t combine(uint32_t lo, uint32_t hi) { return (static_cast<uint64_t>(hi) << 32) | lo; }
 BOOL WINAPI cancelHandler(DWORD event) {
@@ -141,8 +144,8 @@ struct Identity {
             wchar_t image[32768]{}; DWORD count = static_cast<DWORD>(std::size(image));
             wchar_t windows[MAX_PATH + 1]{};
             if (!QueryFullProcessImageNameW(query.h, 0, image, &count)) { error = GetLastError(); return false; }
-            const UINT length = GetWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
-            if (!length || length >= std::size(windows) || !samePath(std::wstring(image, count), std::wstring(windows) + kSearchSuffix)) { error = ERROR_ACCESS_DENIED; return false; }
+            const UINT length = GetSystemWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
+            if (!length || length >= std::size(windows) || !allowedSearchPath(std::wstring(image, count), std::wstring(windows))) { error = ERROR_ACCESS_DENIED; return false; }
             std::vector<BYTE> a, b; bool ours = false, theirs = false;
             if (!token(GetCurrentProcess(), a, ours, error) || !token(query.h, b, theirs, error)) return false;
             if (ours || theirs || !EqualSid(reinterpret_cast<const TOKEN_USER*>(a.data())->User.Sid,
@@ -324,17 +327,34 @@ bool validHeader(const sd::Header& h, DWORD pid, uint64_t creation, const std::a
 }
 PairResult analyze(const sd::Block& a, const sd::Block& b, DWORD pid, uint64_t creation,
                    const std::array<uint32_t, 8>& build, std::array<bool, sd::kCapacity>& seen,
-                   std::vector<sd::Record>& accepted, uint64_t& unstable) {
-    if (a.header.enabled == 0 || a.header.enabled == -1 || b.header.enabled == 0 || b.header.enabled == -1) return PairResult::NotReady;
-    if (!immutableHeaderEqual(a.header, b.header)) { ++unstable; return PairResult::Unstable; }
+                   std::vector<sd::Record>& accepted, uint64_t& unstable, bool priorReady = false) {
+    if (a.header.enabled == 0 || a.header.enabled == -1 || b.header.enabled == 0 || b.header.enabled == -1)
+        return priorReady ? PairResult::InvalidHeader : PairResult::NotReady;
+    if (!immutableHeaderEqual(a.header, b.header)) {
+        if (priorReady) return PairResult::InvalidHeader;
+        ++unstable; return PairResult::Unstable;
+    }
     if (!validHeader(a.header, pid, creation, build) || !validHeader(b.header, pid, creation, build)) return PairResult::InvalidHeader;
     for (size_t i = 0; i < sd::kCapacity; ++i) {
         const auto& x = a.records[i]; const auto& y = b.records[i];
+        if (seen[i]) {
+            const auto prior = std::find_if(accepted.begin(), accepted.end(), [i](const sd::Record& record) {
+                return record.commit == static_cast<LONG>(i + 1);
+            });
+            // A published slot has one lifetime owner: no disappearance, reuse or mutation.
+            if (prior == accepted.end() || std::memcmp(&x, &*prior, sizeof(x)) || std::memcmp(&y, &*prior, sizeof(y)))
+                return PairResult::InvalidRecord;
+            continue;
+        }
         if (x.commit == 0 || y.commit == 0) continue;
         if (x.commit != static_cast<LONG>(i + 1) || y.commit != static_cast<LONG>(i + 1)) return PairResult::InvalidRecord;
         if (std::memcmp(&x, &y, sizeof(x))) { ++unstable; continue; }
         if (!x.tid || !sd::validFields(x.stage, x.attempt, x.stateBits, x.aux)) return PairResult::InvalidRecord;
-        if (!seen[i]) { if (accepted.size() >= sd::kCapacity) return PairResult::InvalidRecord; accepted.push_back(y); seen[i] = true; }
+        // RPM does not atomically snapshot header and records. A writer can publish
+        // after the header was copied; counter relationships cannot reject that race.
+        if (i >= static_cast<size_t>(std::max(a.header.reserved, b.header.reserved))) { ++unstable; continue; }
+        if (accepted.size() >= sd::kCapacity) return PairResult::InvalidRecord;
+        accepted.push_back(y); seen[i] = true;
     }
     return PairResult::Ready;
 }
@@ -392,7 +412,7 @@ int collect(const Options& options) {
             if (!reader.block(a) || !reader.block(b) || !reader.headers()) { result = "BOUNDED_READ_BLOCKED"; error = reader.error; code = 20; break; }
             Module after;
             if (moduleFor(id, tip, after, error) != ModuleResult::Found || after.base != module.base || after.size != module.size) { result = "MODULE_EXITED_OR_CHANGED"; code = 22; break; }
-            const auto status = analyze(a, b, id.pid, id.creation, options.buildWords, seen, rows, unstable);
+            const auto status = analyze(a, b, id.pid, id.creation, options.buildWords, seen, rows, unstable, ready);
             if (status == PairResult::InvalidHeader || status == PairResult::InvalidRecord) { result = status == PairResult::InvalidHeader ? "DIAGNOSTIC_SCHEMA_OR_BUILDID_BLOCKED" : "INVALID_NUMERIC_RECORD_BLOCKED"; code = 20; break; }
             if (status == PairResult::Ready) { ready = true; dropped = b.header.dropped; result = "OBSERVATION_COMPLETE"; }
         }
@@ -413,6 +433,10 @@ void copyBlock(sd::Block& out, const sd::Block& in) { std::memcpy(&out, &in, siz
 int selfTests() {
     Tests t;
     t.check(sizeof(sd::Block) == 3968 && sizeof(sd::Record) == 40 && sizeof(sd::Header) == 128, "FIXED_INTEGER_LAYOUT");
+    const std::wstring systemWindows = L"C:\\Windows", search = systemWindows + kSearchSuffix;
+    t.check(allowedSearchPath(search, systemWindows), "EXACT_SYSTEM_SEARCH_PATH_ACCEPTED");
+    t.check(!allowedSearchPath(std::wstring(L"C:\\Users\\diagnostic\\Windows") + kSearchSuffix, systemWindows), "PRIVATE_WINDOWS_PATH_SPOOF_REJECTED");
+    t.check(!allowedSearchPath(search + L".bak", systemWindows) && !allowedSearchPath(search + L"\\", systemWindows), "SEARCH_SUFFIX_MUST_BE_EXACT");
     std::array<uint32_t, 8> words{}; std::string canonical;
     const wchar_t* hex = L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     t.check(hex64(hex, words, canonical) && words[0] == 0x01234567 && words[1] == 0x89abcdef && canonical.size() == 64, "SHA_BUILD_WORD_MAPPING");
@@ -431,39 +455,110 @@ int selfTests() {
     sd::Block local{}; uint32_t build[8]{}; std::copy(words.begin(), words.end(), build);
     SetLastError(12345);
     t.check(sd::beginAttempt(local) == 0 && !sd::record(local, sd::Stage::Identity, S_OK, 0, 0, 0) && GetLastError() == 12345, "OFF_WRITER_DOES_NOT_CHANGE_LASTERROR");
-    t.check(sd::initialize(local, build, 7, 9) && GetLastError() == 12345 && !sd::initialize(local, build, 7, 9), "INITIALIZE_ONCE_ORDERED_ENABLE");
-    bool attempts = true; for (unsigned i = 1; i <= 12; ++i) attempts = attempts && sd::beginAttempt(local) == i;
+    SetLastError(12345);
+    const bool initialized = sd::initialize(local, build, 7, 9) && GetLastError() == 12345;
+    SetLastError(12345);
+    t.check(initialized && !sd::initialize(local, build, 7, 9) && GetLastError() == 12345, "INITIALIZE_ONCE_ORDERED_ENABLE");
+    bool attempts = true;
+    for (unsigned i = 1; i <= 12; ++i) {
+        SetLastError(12345); const auto attempt = sd::beginAttempt(local);
+        attempts = attempts && attempt == i && GetLastError() == 12345;
+    }
+    SetLastError(12345);
     t.check(attempts && sd::beginAttempt(local) == 0 && local.header.attempts == 12 && GetLastError() == 12345, "ATTEMPT_LIMIT_NO_RESET_OR_WRAP");
+    const auto rejectsWriter = [&](uint32_t attempt, uint32_t bits, uint32_t aux) {
+        const LONG reserved = local.header.reserved;
+        SetLastError(12345);
+        const bool rejected = !sd::record(local, sd::Stage::EndDraw, S_OK, 0, attempt, bits, aux);
+        return rejected && GetLastError() == 12345 && local.header.reserved == reserved;
+    };
+    t.check(rejectsWriter(0, 0, 0), "INVALID_RENDER_ATTEMPT_PRESERVES_LASTERROR");
+    t.check(rejectsWriter(1, sd::state(0, 5, 0), 0), "INVALID_PHASE_PRESERVES_LASTERROR");
+    t.check(rejectsWriter(1, 0, 1), "INVALID_AUX_PRESERVES_LASTERROR");
     std::array<bool, sd::kCapacity> seen{}; std::vector<sd::Record> accepted; uint64_t unstable = 0;
-    t.check(sd::record(local, sd::Stage::EndDraw, static_cast<HRESULT>(0x8899000cL), 0, 1, sd::state(sd::HasTarget, 1, 0)), "FIXED_NUMERIC_RECORD_WRITTEN");
+    SetLastError(12345);
+    t.check(sd::record(local, sd::Stage::EndDraw, static_cast<HRESULT>(0x8899000cL), 0, 1, sd::state(sd::HasTarget, 1, 0)) && GetLastError() == 12345, "FIXED_NUMERIC_RECORD_WRITTEN");
     sd::Block a{}, b{}; copyBlock(a, local); copyBlock(b, local);
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 1 && accepted[0].hr == static_cast<int32_t>(0x8899000cL), "DOUBLE_COMMITTED_COPY_ACCEPTS_EXACT_HRESULT");
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 1, "APPEND_ONLY_SLOT_NOT_DUPLICATED");
-    b.records[0].hr = E_FAIL; seen.fill(false); accepted.clear();
+    a.records[0].hr = b.records[0].hr = E_FAIL;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidRecord, "STABLE_CROSS_PAIR_BODY_MUTATION_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); b.records[0].commit = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidRecord, "SEEN_COMMIT_DISAPPEARS_IN_ONE_COPY_BLOCKED");
+    a.records[0].commit = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidRecord, "SEEN_COMMIT_DISAPPEARS_IN_BOTH_COPIES_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); accepted.clear();
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidRecord, "SEEN_SLOT_MISSING_ACCEPTED_RECORD_BLOCKED");
+    seen.fill(false); b.records[0].hr = E_FAIL;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.empty() && unstable == 1, "CHANGING_BODY_SKIPPED_NOT_OUTPUT");
     copyBlock(b, a); b.records[0].commit = 0;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.empty(), "INCOMPLETE_SLOT_SKIPPED");
-    copyBlock(b, a); a.records[0].commit = b.records[0].commit = 97;
+    copyBlock(a, local); copyBlock(b, local); a.header.committed = b.header.committed = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 1, "PUBLISHED_COMMIT_BEFORE_COUNTER_INCREMENT_ACCEPTED");
+    seen.fill(false); accepted.clear(); copyBlock(a, local); copyBlock(b, local); a.header.reserved = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 1, "OLDER_RESERVED_SNAPSHOT_WITH_NEW_COMMIT_ACCEPTED");
+    seen.fill(false); accepted.clear(); a.header.reserved = b.header.reserved = 0;
+    const auto priorUnstable = unstable;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.empty() && unstable == priorUnstable + 1, "UNOBSERVED_RESERVATION_SKIPPED_AS_UNSTABLE");
+    copyBlock(a, local); copyBlock(b, local); a.header.reserved = b.header.reserved = 97;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidHeader, "OUT_OF_RANGE_RESERVED_COUNTER_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); a.header.committed = b.header.committed = -1;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidHeader, "NEGATIVE_COMMITTED_COUNTER_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local);
+    std::memcpy(&a.records[1], &local.records[0], sizeof(sd::Record)); std::memcpy(&b.records[1], &local.records[0], sizeof(sd::Record));
+    a.records[1].commit = b.records[1].commit = 2; a.header.reserved = b.header.reserved = a.header.committed = b.header.committed = 2;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 2, "SECOND_APPEND_ONLY_SLOT_ACCEPTED");
+    a.records[1].commit = b.records[1].commit = 1;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidRecord, "SEEN_COMMIT_MOVES_BACKWARDS_BLOCKED");
+    seen.fill(false); accepted.clear(); copyBlock(a, local); copyBlock(b, local); a.records[0].commit = b.records[0].commit = 97;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "INVALID_COMMIT_INDEX_BLOCKED");
     copyBlock(a, local); copyBlock(b, local); a.records[0].stage = b.records[0].stage = 0x41424344;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "UNDEFINED_STAGE_BLOCKED");
     copyBlock(a, local); copyBlock(b, local); a.records[0].stateBits = b.records[0].stateBits = 0x80000000;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "UNDEFINED_STATE_BITS_BLOCKED");
-    copyBlock(a, local); copyBlock(b, local); a.header.capacity = b.header.capacity = 97;
+    copyBlock(a, local); copyBlock(b, local); a.records[0].attempt = b.records[0].attempt = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "RENDER_ATTEMPT_ZERO_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); a.records[0].stateBits = b.records[0].stateBits = sd::state(0, 5, 0);
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "INVALID_PHASE_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); a.records[0].aux = b.records[0].aux = 1;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidRecord, "INVALID_STAGE_AUX_BLOCKED");
+    copyBlock(a, local); copyBlock(b, local); a.records[0].stage = b.records[0].stage = static_cast<uint32_t>(sd::Stage::PaintTerminal);
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.size() == 1, "ORDINARY_PAINT_TERMINAL_AUX_ZERO_ACCEPTED");
+    seen.fill(false); accepted.clear(); copyBlock(a, local); copyBlock(b, local); a.header.capacity = b.header.capacity = 97;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidHeader, "UNTRUSTED_CAPACITY_BLOCKED");
     copyBlock(a, local); copyBlock(b, local); a.header.buildIdWords[0] ^= 1; b.header.buildIdWords[0] ^= 1;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::InvalidHeader, "WRONG_BUILDID_BLOCKED");
     copyBlock(a, local); copyBlock(b, local); a.header.enabled = b.header.enabled = -1;
     t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::NotReady, "PARTIAL_INITIALIZATION_NEVER_ACCEPTED");
+    sd::Block empty{}; sd::initialize(empty, build, 7, 9); copyBlock(a, empty); copyBlock(b, empty);
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable) == PairResult::Ready && accepted.empty(), "READY_EMPTY_BLOCK_ESTABLISHES_LIFETIME");
+    b.header.enabled = 0;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidHeader, "READY_LIFETIME_DISABLE_BLOCKED");
+    a.header.enabled = b.header.enabled = -1;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidHeader, "READY_LIFETIME_REINITIALIZATION_BLOCKED");
+    copyBlock(a, empty); copyBlock(b, empty); b.header.pid ^= 1;
+    t.check(analyze(a, b, 7, 9, words, seen, accepted, unstable, true) == PairResult::InvalidHeader, "READY_IMMUTABLE_HEADER_MUTATION_BLOCKED");
     sd::Block concurrent{}; sd::initialize(concurrent, build, 7, 9);
     std::array<std::thread, 4> writers;
-    for (auto& writer : writers) writer = std::thread([&] { for (unsigned i = 0; i < 40; ++i) sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0); });
+    std::array<bool, 4> lastErrors{{true, true, true, true}};
+    for (size_t index = 0; index < writers.size(); ++index) writers[index] = std::thread([&, index] {
+        for (unsigned i = 0; i < 40; ++i) {
+            SetLastError(12345); sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0);
+            if (GetLastError() != 12345) lastErrors[index] = false;
+        }
+    });
     for (auto& writer : writers) writer.join();
+    t.check(std::all_of(lastErrors.begin(), lastErrors.end(), [](bool preserved) { return preserved; }), "CONTENDED_WRITERS_PRESERVE_LASTERROR");
     bool commits = true; for (unsigned i = 0; i < 96; ++i) commits = commits && concurrent.records[i].commit == static_cast<LONG>(i + 1);
     t.check(commits && concurrent.header.reserved == 96 && concurrent.header.committed == 96 && concurrent.header.dropped > 0, "CONCURRENT_APPEND_SLOT_COMMIT_CAP_NO_OVERWRITE");
+    SetLastError(12345);
+    t.check(!sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0) && GetLastError() == 12345 && concurrent.header.reserved == 96 && concurrent.header.committed == 96, "FULL_QUOTA_REJECTION_PRESERVES_LASTERROR");
     concurrent.header.dropped = std::numeric_limits<LONG>::max() - 1;
-    sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0); sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0);
-    t.check(concurrent.header.dropped == std::numeric_limits<LONG>::max(), "DROPPED_SATURATES_NO_SIGNED_WRAP");
+    SetLastError(12345);
+    const bool droppedOnce = !sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0) && GetLastError() == 12345;
+    SetLastError(12345);
+    const bool droppedTwice = !sd::record(concurrent, sd::Stage::EndDraw, E_FAIL, 0, 1, 0) && GetLastError() == 12345;
+    t.check(droppedOnce && droppedTwice && concurrent.header.dropped == std::numeric_limits<LONG>::max(), "DROPPED_SATURATES_NO_SIGNED_WRAP");
     Identity self;
     const bool identityOk = self.open(GetCurrentProcessId(), true);
     t.check(identityOk && self.current(), "NORMAL_QUERY_VMREAD_OWN_PROCESS_ONLY");
