@@ -52,15 +52,20 @@ edit('windows/src/tsf/text_service.cpp', s => {
         (result.owner ? searchdiag::ActualOwner | searchdiag::RootOk : 0u), diagnosticOwnerSource);`);
 });
 edit('windows/src/tsf/candidate_window.h', s => {
+  s.replace('#include "candidate_motion.h"', '#include "candidate_motion.h"\n#include "search_render_diagnostic_runtime_v7.h"');
   s.replace('    bool ensureWindow(HWND owner);',
-    '    uint32_t searchDiagnosticState(BYTE alpha = 0, bool revealing = false) const noexcept;\n    uint32_t searchDiagnosticAttempt_ = 0, searchDiagnosticPaintPass_ = 0;\n    bool searchDiagnosticRequestedOwner_ = false;\n    bool ensureWindow(HWND owner);');
+`    uint32_t searchDiagnosticState(BYTE alpha = 0, bool revealing = false) const noexcept;
+    uint32_t searchDiagnosticAttempt_ = 0;
+    searchdiag::runtime::Context searchDiagnosticPaintContext_, searchDiagnosticResourceContext_, searchDiagnosticAnimationContext_;
+    bool searchDiagnosticRequestedOwner_ = false;
+    bool ensureWindow(HWND owner);`);
 });
 edit('windows/src/tsf/candidate_window.cpp', s => {
   s.replace('#include "tsf_contract.h"', '#include "tsf_contract.h"\n#include "search_render_diagnostic_runtime_v7.h"');
   s.replace('bool CandidateWindow::ensureResources() {',
 `uint32_t CandidateWindow::searchDiagnosticState(BYTE alpha, bool revealing) const noexcept {
-    // Only field-derived state. No extra User32/COM call, visibility query,
-    // owner lookup, text, candidate, geometry, or pointer enters the record.
+    // Field-only, sampled at the record site (not an immutable show snapshot).
+    // No extra visibility/owner/geometry/COM query; Visible bit is UNSAMPLED.
     const uint32_t bits = (searchDiagnosticRequestedOwner_ ? searchdiag::RequestedOwner : 0u) |
         (owner_ ? searchdiag::ActualOwner : 0u) | (target_ ? searchdiag::HasTarget : 0u) |
         (brush_ ? searchdiag::HasBrush : 0u) | (animationTimer_ ? searchdiag::Timer : 0u) |
@@ -70,6 +75,33 @@ edit('windows/src/tsf/candidate_window.cpp', s => {
 }
 
 bool CandidateWindow::ensureResources() {`);
+  s.replace(`    if (!d2d_ && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf()))) {
+        return false;
+    }
+    if (!dwrite_ && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                               reinterpret_cast<IUnknown **>(dwrite_.GetAddressOf())))) {
+        return false;
+    }`,
+`    const auto diagnosticContext = searchdiag::runtime::consume(searchDiagnosticResourceContext_, searchDiagnosticAttempt_);
+    const auto diagnosticFailure = [&](HRESULT hr) {
+        searchdiag::runtime::render(searchdiag::Stage::Resources, hr, 0, diagnosticContext.attempt, searchDiagnosticState(opacity_));
+        return false;
+    };
+    if (!d2d_) {
+        const HRESULT diagnosticFactory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf());
+        if (FAILED(diagnosticFactory)) return diagnosticFailure(diagnosticFactory);
+    }
+    if (!dwrite_) {
+        const HRESULT diagnosticFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                               reinterpret_cast<IUnknown **>(dwrite_.GetAddressOf()));
+        if (FAILED(diagnosticFactory)) return diagnosticFailure(diagnosticFactory);
+    }`);
+  s.replace(`            if (FAILED(hr)) return false;
+            return SUCCEEDED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP));`,
+`            if (FAILED(hr)) return diagnosticFailure(hr);
+            const HRESULT diagnosticWrapping = format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (FAILED(diagnosticWrapping)) return diagnosticFailure(diagnosticWrapping);
+            return true;`);
   s.replace(`                           const std::string &accentName, const std::string &themeName, HWND owner) {
     ThreadDpiScope dpiScope;
     if (!ensureWindow(owner)) return;`,
@@ -85,17 +117,28 @@ bool CandidateWindow::ensureResources() {`);
         diagnosticWindowError, diagnosticAttempt, searchDiagnosticState());
     if (!diagnosticWindow) return;`);
   s.replace(`    if (!ensureResources()) { positioning_ = false; hide(); return; }`,
-`    if (!ensureResources()) {
-        searchdiag::runtime::render(searchdiag::Stage::Resources, S_FALSE, 0, diagnosticAttempt, searchDiagnosticState());
-        positioning_ = false; hide(); return;
+`    const auto diagnosticResources = [&] {
+        searchdiag::runtime::ContextScope scope(searchDiagnosticResourceContext_, diagnosticAttempt);
+        return ensureResources();
+    };
+    if (!diagnosticResources()) { positioning_ = false; hide(); return; }`);
+  s.replace('    updateAnimation(!wasVisible);',
+`    {
+        searchdiag::runtime::ContextScope scope(searchDiagnosticAnimationContext_, diagnosticAttempt);
+        updateAnimation(!wasVisible);
     }`);
   s.replace(`void CandidateWindow::updateAnimation(bool showWindow) {
     if (!hwnd_) return;`,
 `void CandidateWindow::updateAnimation(bool showWindow) {
-    const auto diagnosticAttempt = searchDiagnosticAttempt_;
+    const auto diagnosticContext = searchdiag::runtime::consume(searchDiagnosticAnimationContext_, searchDiagnosticAttempt_);
+    const auto diagnosticAttempt = diagnosticContext.attempt;
     const auto diagnosticRecord = [&](searchdiag::Stage stage, HRESULT hr, DWORD error, BYTE alpha = 0,
                                       bool revealing = false, uint32_t aux = 0) {
         searchdiag::runtime::render(stage, hr, error, diagnosticAttempt, searchDiagnosticState(alpha, revealing), aux);
+    };
+    const auto diagnosticHide = [&] {
+        searchdiag::runtime::ContextScope scope(searchDiagnosticAnimationContext_, diagnosticAttempt);
+        hide();
     };
     if (!hwnd_) return;`);
   s.replace('        animationTimer_ = SetTimer(hwnd_, kAnimationTimer, animationInterval_, nullptr) != 0;',
@@ -116,26 +159,30 @@ bool CandidateWindow::ensureResources() {`);
 `        const BOOL diagnosticAlpha = SetLayeredWindowAttributes(drawingWindow, 0, 0, LWA_ALPHA);
         const DWORD diagnosticAlphaError = diagnosticAlpha ? ERROR_SUCCESS : GetLastError();
         diagnosticRecord(searchdiag::Stage::Alpha, diagnosticAlpha ? S_OK : S_FALSE, diagnosticAlphaError, 0, revealing);
-        if (!diagnosticAlpha) { diagnosticRecord(searchdiag::Stage::Hide, S_OK, 0, alpha, revealing, 3); hide(); return; }`);
+        if (!diagnosticAlpha) { diagnosticRecord(searchdiag::Stage::Hide, S_OK, 0, alpha, revealing, 3); diagnosticHide(); return; }`);
   s.replace(`        if (!SetWindowPos(drawingWindow, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left, height,
                           SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW | (sameSize ? SWP_NOSIZE : 0) |
-                          (showWindow ? SWP_SHOWWINDOW : 0) | (establishZOrder ? 0 : SWP_NOZORDER))) {`,
+                          (showWindow ? SWP_SHOWWINDOW : 0) | (establishZOrder ? 0 : SWP_NOZORDER))) {
+            positioned_ = false;
+            hide();`,
 `        const BOOL diagnosticPosition = SetWindowPos(drawingWindow, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left, height,
                           SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW | (sameSize ? SWP_NOSIZE : 0) |
                           (showWindow ? SWP_SHOWWINDOW : 0) | (establishZOrder ? 0 : SWP_NOZORDER));
         const DWORD diagnosticPositionError = diagnosticPosition ? ERROR_SUCCESS : GetLastError();
         diagnosticRecord(searchdiag::Stage::SetWindowPos, diagnosticPosition ? S_OK : S_FALSE, diagnosticPositionError, alpha, revealing);
         if (!diagnosticPosition) {
-            diagnosticRecord(searchdiag::Stage::Hide, S_OK, 0, alpha, revealing, 2);`);
+            diagnosticRecord(searchdiag::Stage::Hide, S_OK, 0, alpha, revealing, 2);
+            positioned_ = false;
+            diagnosticHide();`);
   s.replace('    if (revealing && !paint() && !paint()) { hide(); return; }',
 `    const auto diagnosticPaint = [&](uint32_t pass) {
-        searchdiag::runtime::PaintPassScope diagnosticScope(searchDiagnosticPaintPass_, pass);
+        searchdiag::runtime::ContextScope scope(searchDiagnosticPaintContext_, diagnosticAttempt, pass);
         return paint();
     };
     if (revealing && !diagnosticPaint(1) && !diagnosticPaint(2)) {
         diagnosticRecord(searchdiag::Stage::FirstDrawFailure, S_FALSE, 0, alpha, revealing);
         diagnosticRecord(searchdiag::Stage::Hide, S_OK, 0, alpha, revealing, 1);
-        hide(); return;
+        diagnosticHide(); return;
     }`);
   s.replace('    if (alpha != opacity_ && SetLayeredWindowAttributes(drawingWindow, 0, alpha, LWA_ALPHA)) opacity_ = alpha;',
 `    if (alpha != opacity_) {
@@ -151,8 +198,8 @@ bool CandidateWindow::ensureResources() {`);
   s.replace(`bool CandidateWindow::paint() {
     if (!hwnd_ || !ensureResources()) return false;`,
 `bool CandidateWindow::paint() {
-    const auto diagnosticAttempt = searchDiagnosticAttempt_;
-    const auto diagnosticPass = std::exchange(searchDiagnosticPaintPass_, 0u);
+    const auto diagnosticContext = searchdiag::runtime::consume(searchDiagnosticPaintContext_, searchDiagnosticAttempt_);
+    const auto diagnosticAttempt = diagnosticContext.attempt, diagnosticPass = diagnosticContext.pass;
     const auto diagnosticRecord = [&](searchdiag::Stage stage, HRESULT hr, DWORD error = 0) {
         searchdiag::runtime::render(stage, hr, error, diagnosticAttempt, searchDiagnosticState(opacity_), 0);
     };
@@ -161,10 +208,11 @@ bool CandidateWindow::ensureResources() {`);
             diagnosticAttempt, searchDiagnosticState(opacity_), diagnosticPass);
         return result;
     };
-    if (!hwnd_ || !ensureResources()) {
-        diagnosticRecord(searchdiag::Stage::Resources, S_FALSE);
-        return diagnosticTerminal(false);
-    }`);
+    const auto diagnosticResources = [&] {
+        searchdiag::runtime::ContextScope scope(searchDiagnosticResourceContext_, diagnosticAttempt);
+        return ensureResources();
+    };
+    if (!hwnd_ || !diagnosticResources()) return diagnosticTerminal(false);`);
   s.replace('    GetClientRect(hwnd_, &client);',
 `    const BOOL diagnosticClient = GetClientRect(hwnd_, &client);
     const DWORD diagnosticClientError = diagnosticClient ? ERROR_SUCCESS : GetLastError();
