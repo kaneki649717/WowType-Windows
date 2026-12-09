@@ -6,6 +6,7 @@ name: Search numeric diagnostic schema and collector safety preflight
       - windows/src/tsf/search_render_diagnostic_v7.h
       - windows/tests/search_render_diagnostic_collector_v7.cpp
       - scripts/test-search-render-diagnostic-collector-v7.mjs
+      - scripts/verify-search-render-diagnostic-pe-v7.mjs
       - .github/workflows/wowtype-search-render-diagnostic-v7.yml
   workflow_dispatch:
 permissions:
@@ -30,6 +31,8 @@ jobs:
           mkdir -p build/search-diag-collector
           node --check scripts/test-search-render-diagnostic-collector-v7.mjs
           node scripts/test-search-render-diagnostic-collector-v7.mjs | tee build/search-diag-collector/source-contract.json
+          node --check scripts/verify-search-render-diagnostic-pe-v7.mjs
+          node scripts/verify-search-render-diagnostic-pe-v7.mjs --self-test | tee build/search-diag-collector/tip-pe-gate-selftest.json
           printf '#include "windows/src/tsf/search_render_diagnostic_v7.h"\nint main() { return sizeof(wowtype::tsf::searchdiag::Block)==3968 ? 0 : 1; }\n' > header-self-contained.cpp
           git rev-parse HEAD > build/search-diag-collector/source-commit.txt
       - name: Compile standalone header and actual native collector
