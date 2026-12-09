@@ -28,13 +28,16 @@ function inspect(data, buildId) {
     const at = table + i * 40;
     const name = take(at, 8), virtual = u32(at + 8), rva = u32(at + 12), size = u32(at + 16), raw = u32(at + 20), flags = u32(at + 36);
     take(raw, size);
-    if (rva > imageSize || virtual > imageSize - rva) throw new Error('Section outside image');
+    const span = Math.max(virtual, size);
+    if (!span || rva < headers || rva > imageSize || span > imageSize - rva || (size && raw < headers)) throw new Error('Section outside image or headers overlap');
+    if (sections.some(s => rva < s.rva + Math.max(s.virtual, s.size) && s.rva < rva + span)) throw new Error('Overlapping virtual sections');
+    if (size && sections.some(s => s.size && raw < s.raw + s.size && s.raw < raw + size)) throw new Error('Overlapping raw sections');
     sections.push({ name, virtual, rva, size, raw, flags });
   }
   const matches = sections.filter(s => s.name.equals(Buffer.from('.wtdiag\0', 'ascii')));
   if (matches.length !== 1) throw new Error('Expected exactly one diagnostic section');
   const s = matches[0];
-  if (s.virtual !== BLOCK || s.size < BLOCK || s.size > 4096 || (s.rva & 7) || (s.flags & 0x30000000) || (s.flags & 0xc0000000) !== 0xc0000000) {
+  if (s.virtual !== BLOCK || s.size < BLOCK || s.size > 4096 || (s.rva & 7) || (s.flags & 0x32000000) || (s.flags & 0xc0000000) !== 0xc0000000) {
     throw new Error('Diagnostic section size/permissions rejected');
   }
   const b = take(s.raw, BLOCK), value = at => b.readUInt32LE(at);
@@ -94,6 +97,7 @@ if (args.length === 1 && args[0] === '--self-test') {
   bad(b => b.write('ordinary', table, 'ascii'));
   bad(b => b.writeUInt32LE(0xe0000040, table + 36));
   bad(b => b.writeUInt32LE(0xd0000040, table + 36));
+  bad(b => b.writeUInt32LE(0xc2000040, table + 36));
   bad(b => b.writeUInt32LE(4097, table + 8));
   bad(b => b.writeUInt32LE(4192, table + 16));
   bad(b => b.writeUInt32LE(0xffffffff, table + 20));
