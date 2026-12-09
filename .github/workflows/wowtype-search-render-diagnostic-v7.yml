@@ -1,0 +1,86 @@
+name: Search numeric diagnostic schema and collector safety preflight
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - windows/src/tsf/search_render_diagnostic_v7.h
+      - windows/tests/search_render_diagnostic_collector_v7.cpp
+      - scripts/test-search-render-diagnostic-collector-v7.mjs
+      - .github/workflows/wowtype-search-render-diagnostic-v7.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: search-render-diagnostic-collector-v7
+  cancel-in-progress: false
+jobs:
+  safety:
+    if: github.ref == 'refs/heads/fix/windows-tsf-root-cause-v5'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate fixed protocol and two bounded RPM sites
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/search-diag-collector
+          node --check scripts/test-search-render-diagnostic-collector-v7.mjs
+          node scripts/test-search-render-diagnostic-collector-v7.mjs | tee build/search-diag-collector/source-contract.json
+          printf '#include "windows/src/tsf/search_render_diagnostic_v7.h"\nint main() { return sizeof(wowtype::tsf::searchdiag::Block)==3968 ? 0 : 1; }\n' > header-self-contained.cpp
+          git rev-parse HEAD > build/search-diag-collector/source-commit.txt
+      - name: Compile standalone header and actual native collector
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /WX header-self-contained.cpp /Fe:build/search-diag-collector/header-self.exe /Fo:build/search-diag-collector/header-self.obj
+          if errorlevel 1 exit /b 1
+          build\search-diag-collector\header-self.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /WX /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/search_render_diagnostic_collector_v7.cpp /Fe:build/search-diag-collector/SearchRenderDiagnosticCollector.exe /Fo:build/search-diag-collector/collector.obj /link user32.lib advapi32.lib shell32.lib ole32.lib bcrypt.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+          dumpbin /imports build\search-diag-collector\SearchRenderDiagnosticCollector.exe > build\search-diag-collector\imports.txt
+          if errorlevel 1 exit /b 1
+      - name: Inspect actual collector PE section and forbidden API imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/test-search-render-diagnostic-collector-v7.mjs --pe build/search-diag-collector/SearchRenderDiagnosticCollector.exe --kind collector | tee build/search-diag-collector/pe-gate.json
+      - name: Test only own diagnostic section and reject foreign target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $rows = & .\build\search-diag-collector\SearchRenderDiagnosticCollector.exe --self-test
+          $code = $LASTEXITCODE
+          $rows | Set-Content build/search-diag-collector/selftest.jsonl -Encoding utf8
+          $rows
+          if ($code -ne 0) { throw "Actual collector selftests failed: $code" }
+          $records = @($rows | ForEach-Object { $_ | ConvertFrom-Json })
+          $summary = $records[-1]
+          if ($summary.result -ne 'SELF_TEST_PASS' -or $summary.failed -ne 0 -or $summary.tests -lt 30 -or $summary.SearchHost -ne 'NOT_TESTED') { throw 'Incomplete safety coverage' }
+          $hex = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+          $blocked = & .\build\search-diag-collector\SearchRenderDiagnosticCollector.exe --pid $PID --seconds 1 --ack-read-only --expect-tip-sha256 $hex --expect-build-id $hex
+          $code = $LASTEXITCODE
+          $blocked | Set-Content build/search-diag-collector/foreign-rejection.json -Encoding utf8
+          if ($code -ne 20 -or ($blocked | ConvertFrom-Json).result -ne 'IDENTITY_OR_READ_PERMISSION_BLOCKED') { throw 'Non-Search process accepted' }
+          $invalid = & .\build\search-diag-collector\SearchRenderDiagnosticCollector.exe --self-test --pid $PID
+          $code = $LASTEXITCODE
+          if ($code -ne 2 -or ($invalid | ConvertFrom-Json).result -ne 'INVALID_ARGUMENTS') { throw 'Selftest target override accepted' }
+          Get-FileHash windows/src/tsf/search_render_diagnostic_v7.h,build/search-diag-collector/SearchRenderDiagnosticCollector.exe -Algorithm SHA256 | Format-List
+          'Collector safety only: own process diagnostic section read. SearchHost/D2D/pixels not tested. No TIP build/install in this workflow.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: search-diagnostic-collector-safety-evidence
+          path: |
+            build/search-diag-collector/*.json
+            build/search-diag-collector/*.jsonl
+            build/search-diag-collector/*.txt
+          if-no-files-found: warn
+          retention-days: 7
