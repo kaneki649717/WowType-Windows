@@ -1,0 +1,77 @@
+name: Search diagnostic production equivalence Windows preflight
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - scripts/apply-search-render-diagnostics-v7.mjs
+      - scripts/test-search-render-diagnostics-v7.mjs
+      - scripts/prepare-search-render-diagnostics-v7.sh
+      - windows/src/tsf/search_render_diagnostic_runtime_v7.h
+      - windows/src/tsf/search_render_diagnostic_runtime_v7.cpp
+      - windows/tests/search_render_diagnostics_v7_test.cpp
+      - .github/workflows/wowtype-search-render-diagnostic-equivalence-v7.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: search-render-diagnostic-equivalence-v7
+  cancel-in-progress: false
+jobs:
+  equivalence:
+    if: github.ref == 'refs/heads/fix/windows-tsf-root-cause-v5'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Keep exact LF source anchors
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Capture exact baseline then assemble opt-in diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-search-render-diagnostics-v7.sh
+          node scripts/verify-search-render-diagnostic-pe-v7.mjs --self-test
+          mkdir -p build/diagnostic-equivalence
+          cp build/search-render-diagnostic-v7/build-id* build/diagnostic-equivalence/
+      - name: Compile actual production functions and diagnostic runtime with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /MT /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 windows/tests/search_render_diagnostics_v7_test.cpp windows/src/tsf/search_render_diagnostic_runtime_v7.cpp /Fe:build/diagnostic-equivalence/diagnostics-test.exe /Fo:build/diagnostic-equivalence/ /link user32.lib gdi32.lib ole32.lib d2d1.lib dwrite.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+      - name: Execute isolated cases against exact production baseline and overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol')
+          foreach ($case in $cases) {
+            $lines = & .\build\diagnostic-equivalence\diagnostics-test.exe --case $case
+            $code = $LASTEXITCODE
+            $lines | Set-Content "build/diagnostic-equivalence/$case.jsonl" -Encoding utf8
+            $lines
+            if ($code -ne 0) { throw "Actual diagnostic production case failed: $case exit=$code" }
+            $records = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
+            $summary = $records[-1]
+            if ($summary.result -ne 'SEARCH_RENDER_DIAGNOSTICS_PASS' -or $summary.failures -ne 0) { throw "Invalid diagnostic equivalence: $case" }
+          }
+          'Production equivalence only. Controlled HRESULT errors are not observed SearchHost errors; no target DLL install or user-machine action.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: search-render-diagnostic-v7-production-equivalence
+          path: |
+            build/diagnostic-equivalence/*.jsonl
+            build/diagnostic-equivalence/*.txt
+            build/search-render-diagnostics/*.json
+            build/search-render-diagnostics/*.inc
+            build/search-render-lifecycle/source-extraction.json
+            build/final-evidence/
+          if-no-files-found: warn
+          retention-days: 7
