@@ -37,7 +37,7 @@ function inspect(data, buildId) {
   const matches = sections.filter(s => s.name.equals(Buffer.from('.wtdiag\0', 'ascii')));
   if (matches.length !== 1) throw new Error('Expected exactly one diagnostic section');
   const s = matches[0];
-  if (s.virtual !== BLOCK || s.size < BLOCK || s.size > 4096 || (s.rva & 7) || (s.flags & 0x32000000) || (s.flags & 0xc0000000) !== 0xc0000000) {
+  if (s.virtual !== BLOCK || s.size < BLOCK || s.size > 4096 || (s.rva & 7) || (s.flags & 0x32000000) || ((s.flags & 0xc0000000) >>> 0) !== 0xc0000000) {
     throw new Error('Diagnostic section size/permissions rejected');
   }
   const b = take(s.raw, BLOCK), value = at => b.readUInt32LE(at);
