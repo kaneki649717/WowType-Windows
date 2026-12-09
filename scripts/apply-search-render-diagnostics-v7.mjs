@@ -121,7 +121,11 @@ bool CandidateWindow::ensureResources() {`);
         searchdiag::runtime::ContextScope scope(searchDiagnosticResourceContext_, diagnosticAttempt);
         return ensureResources();
     };
-    if (!diagnosticResources()) { positioning_ = false; hide(); return; }`);
+    if (!diagnosticResources()) {
+        positioning_ = false;
+        searchdiag::runtime::ContextScope scope(searchDiagnosticAnimationContext_, diagnosticAttempt);
+        hide(); return;
+    }`);
   s.replace('    updateAnimation(!wasVisible);',
 `    {
         searchdiag::runtime::ContextScope scope(searchDiagnosticAnimationContext_, diagnosticAttempt);
@@ -244,5 +248,13 @@ bool CandidateWindow::ensureResources() {`);
     }
     return diagnosticTerminal(true);`);
 });
+// The full show() is NOT exercised by the narrow drawing fixture. Enforce this
+// reviewed original resource-failure call site structurally instead of claiming
+// a dynamic full-show transaction test that we did not run.
+assert(readFileSync('windows/src/tsf/candidate_window.cpp', 'utf8').includes(`    if (!diagnosticResources()) {
+        positioning_ = false;
+        searchdiag::runtime::ContextScope scope(searchDiagnosticAnimationContext_, diagnosticAttempt);
+        hide(); return;
+    }`), 'show resource-failure hide must retain its captured attempt');
 execFileSync('git', ['diff', '--cached', '--check'], { stdio: 'inherit' });
 console.log('SEARCH_RENDER_DIAGNOSTIC_ONLY=1 PRODUCT_FIX=0 SEARCHHOST_RUNTIME_NOT_TESTED=1 buildId=' + args[1]);
