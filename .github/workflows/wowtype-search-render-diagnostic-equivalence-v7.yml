@@ -49,7 +49,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $cases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol')
+          $listLines = & .\build\diagnostic-equivalence\diagnostics-test.exe --list-cases
+          $listCode = $LASTEXITCODE
+          $listLines | Set-Content 'build/diagnostic-equivalence/case-list.json' -Encoding utf8
+          if ($listCode -ne 0) { throw "Diagnostic case list failed: exit=$listCode" }
+          $cases = ConvertFrom-Json -InputObject ($listLines -join "`n") -NoEnumerate
+          if ($cases -isnot [array] -or $cases.Count -lt 20) { throw 'Expected a JSON array with at least 20 diagnostic cases' }
+          $seenCases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          foreach ($case in $cases) {
+            if ($case -isnot [string] -or $case -cnotmatch '^[a-z][a-z0-9-]{0,63}$' -or -not $seenCases.Add($case)) { throw 'Invalid or duplicate diagnostic case name' }
+          }
+          $requiredCases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol','owner','reentrant-attempt','reentrant-off-attempt')
+          foreach ($requiredCase in $requiredCases) {
+            if (-not $seenCases.Contains($requiredCase)) { throw "Required diagnostic case missing: $requiredCase" }
+          }
           foreach ($case in $cases) {
             $lines = & .\build\diagnostic-equivalence\diagnostics-test.exe --case $case
             $code = $LASTEXITCODE
