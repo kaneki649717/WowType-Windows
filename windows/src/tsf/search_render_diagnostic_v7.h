@@ -3,9 +3,9 @@
 // configuration, pointers, or window contents. This header defines NO global.
 // The diagnostic build alone allocates exactly one Block in non-exec .wtdiag.
 #include <windows.h>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <type_traits>
 
 namespace wowtype::tsf::searchdiag {
@@ -35,15 +35,16 @@ inline constexpr uint32_t kStateMask = 0x00ff7fffu;
 inline constexpr uint32_t state(uint32_t flags, uint32_t phase, uint32_t alpha) {
     return (flags & 0xfffu) | ((phase & 7u) << kPhaseShift) | ((alpha & 255u) << kAlphaShift);
 }
-// aux: owner stages 0=none/1=view/2=focus; PaintTerminal 1=first/2=second;
+// aux: owner stages 0=none/1=view/2=focus; PaintTerminal 0=ordinary/1=first/2=second;
 // Hide 0=normal/1=both-paints-failed/2=position-failed/3=alpha-failed/
 // 4=destroy/5=service; ImeAnnounce 0=none/1=show/2=hide/3=change.
 // Every other stage MUST use aux=0. HRESULT and Win32 error retain all 32 bits.
+// Only Identity/Owner stages 1..4 may use attempt=0 (unassociated owner).
 inline constexpr bool validFields(uint32_t stage, uint32_t attempt, uint32_t bits, uint32_t aux) {
-    if (stage < 1 || stage > 18 || attempt > kAttemptLimit || (bits & ~kStateMask) ||
-        ((bits >> kPhaseShift) & 7u) > 4u) return false;
+    if (stage < 1 || stage > 18 || attempt > kAttemptLimit || (stage >= 5 && attempt == 0) ||
+        (bits & ~kStateMask) || ((bits >> kPhaseShift) & 7u) > 4u) return false;
     if (stage >= 2 && stage <= 4) return aux <= 2;
-    if (stage == 14) return aux == 1 || aux == 2;
+    if (stage == 14) return aux <= 2;
     if (stage == 16) return aux <= 5;
     if (stage == 18) return aux <= 3;
     return aux == 0;
@@ -82,16 +83,18 @@ public:
     PreserveLastError& operator=(const PreserveLastError&) = delete;
 };
 inline LONG readCounter(volatile LONG& value) { return InterlockedCompareExchange(&value, 0, 0); }
+// Diagnostic counters must never delay rendering under contention. Dropped is
+// therefore a saturating LOWER BOUND, not proof that all events were captured.
 inline void incrementSaturated(volatile LONG& value) {
     LONG before = readCounter(value);
-    while (before >= 0 && before < std::numeric_limits<LONG>::max()) {
+    for (uint32_t tries = 0; tries < kCapacity && before >= 0 && before < LONG_MAX; ++tries) {
         const LONG observed = InterlockedCompareExchange(&value, before + 1, before);
         if (observed == before) return;
         before = observed;
     }
 }
 // Call only after the diagnostic writer has verified the exact Search process.
-// This is ONE block-lifetime initialization, never reset on TIP reactivation.
+// ONE block-lifetime initialization, never reset on TIP reactivation.
 // enabled: 0=never initialized, -1=initialization in progress, 1=published.
 inline bool initialize(Block& block, const uint32_t (&build)[8], uint32_t pid, uint64_t creation) {
     PreserveLastError preserve;
@@ -100,7 +103,7 @@ inline bool initialize(Block& block, const uint32_t (&build)[8], uint32_t pid, u
     if (!pid || !creation || !nonzeroBuild || InterlockedCompareExchange(&block.header.enabled, -1, 0) != 0) return false;
     auto& h = block.header;
     h.magic0 = kMagic0; h.magic1 = kMagic1; h.version = kVersion;
-    h.headerBytes = sizeof(Header); h.recordBytes = sizeof(Record); h.capacity = kCapacity;
+    h.headerBytes = static_cast<uint32_t>(sizeof(Header)); h.recordBytes = static_cast<uint32_t>(sizeof(Record)); h.capacity = kCapacity;
     h.reserved = h.committed = h.dropped = h.attempts = 0;
     h.pid = pid; h.creationLo = static_cast<uint32_t>(creation); h.creationHi = static_cast<uint32_t>(creation >> 32);
     h.attemptLimit = kAttemptLimit; h.flags = 0;
@@ -109,13 +112,14 @@ inline bool initialize(Block& block, const uint32_t (&build)[8], uint32_t pid, u
         r.commit = 0; r.stage = r.tickLo = r.tickHi = r.tid = r.attempt = 0;
         r.hr = 0; r.win32 = r.stateBits = r.aux = 0;
     }
-    InterlockedExchange(&h.enabled, 1); // Publish only after every header field is ready.
+    InterlockedExchange(&h.enabled, 1); // Publish after the immutable header is ready.
     return true;
 }
 inline uint32_t beginAttempt(Block& block) {
     PreserveLastError preserve;
     if (readCounter(block.header.enabled) != 1) return 0;
     LONG before = readCounter(block.header.attempts);
+    // Every unsuccessful CAS observes a strictly newer counter, at most 12.
     while (before >= 0 && before < static_cast<LONG>(kAttemptLimit)) {
         const LONG observed = InterlockedCompareExchange(&block.header.attempts, before + 1, before);
         if (observed == before) return static_cast<uint32_t>(before + 1);
@@ -133,7 +137,7 @@ inline bool record(Block& block, Stage stage, HRESULT hr, DWORD win32, uint32_t 
         if (slot < 0 || slot >= static_cast<LONG>(kCapacity)) { incrementSaturated(h.dropped); return false; }
         const LONG observed = InterlockedCompareExchange(&h.reserved, slot + 1, slot);
         if (observed == slot) break;
-        slot = observed;
+        slot = observed; // At most 96 monotonic changes, no wait for a commit.
     }
     auto& r = block.records[slot];
     const uint64_t tick = GetTickCount64();
@@ -141,7 +145,7 @@ inline bool record(Block& block, Stage stage, HRESULT hr, DWORD win32, uint32_t 
     r.tid = GetCurrentThreadId(); r.attempt = attempt; r.hr = static_cast<int32_t>(hr);
     r.win32 = win32; r.stateBits = bits; r.aux = aux;
     InterlockedExchange(&r.commit, slot + 1); // Single slot owner; no overwrite/ABA.
-    InterlockedIncrement(&h.committed);
+    InterlockedIncrement(&h.committed); // At most kCapacity successful reservations.
     return true;
 }
 } // namespace wowtype::tsf::searchdiag
