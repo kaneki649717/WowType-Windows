@@ -43,7 +43,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $cases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol')
+          $listLines = & .\build\diagnostic-preflight\diagnostics-test.exe --list-cases
+          $listCode = $LASTEXITCODE
+          $listLines | Set-Content 'build/diagnostic-preflight/case-list.json' -Encoding utf8
+          if ($listCode -ne 0) { throw "Diagnostic case list failed: exit=$listCode" }
+          $cases = ConvertFrom-Json -InputObject ($listLines -join "`n") -NoEnumerate
+          if ($cases -isnot [array] -or $cases.Count -lt 20) { throw 'Expected a JSON array with at least 20 diagnostic cases' }
+          $seenCases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          foreach ($case in $cases) {
+            if ($case -isnot [string] -or $case -cnotmatch '^[a-z][a-z0-9-]{0,63}$' -or -not $seenCases.Add($case)) { throw 'Invalid or duplicate diagnostic case name' }
+          }
+          $requiredCases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol','owner','reentrant-attempt','reentrant-off-attempt')
+          foreach ($requiredCase in $requiredCases) {
+            if (-not $seenCases.Contains($requiredCase)) { throw "Required diagnostic case missing: $requiredCase" }
+          }
           foreach ($case in $cases) {
             $lines = & .\build\diagnostic-preflight\diagnostics-test.exe --case $case
             $code = $LASTEXITCODE
@@ -232,55 +245,7 @@ jobs:
       - name: Execute this diagnostic EXE without script fallback
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'BLOCKED: no install permission; no elevation bypass' }
-          $target = Join-Path $env:ProgramFiles 'WowType'
-          $key = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
-          if ((Test-Path $target) -or (Test-Path $key)) { throw 'Expected fresh runner' }
-          $payload = Join-Path $env:RUNNER_TEMP 'diag-payload'
-          $distribution = Join-Path $env:RUNNER_TEMP 'diag-distribution'
-          foreach ($line in Get-Content (Join-Path $payload 'SHA256SUMS')) {
-            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed payload manifest' }
-            $digest = $Matches[1]; $name = $Matches[2]
-            if ((Get-FileHash (Join-Path $payload $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Payload mismatch' }
-          }
-          $seen = @{}
-          foreach ($line in Get-Content (Join-Path $distribution 'DIAGNOSTIC-BINARY-SHA256SUMS')) {
-            if ($line -notmatch '^([0-9a-f]{64})  (WowType-search-render-DIAGNOSTIC-v7(?:-setup\.exe|\.zip)|DIAGNOSTIC-TIP-METADATA\.json)$') { throw 'Malformed diagnostic manifest' }
-            $digest = $Matches[1]; $name = $Matches[2]
-            if ($seen.ContainsKey($name)) { throw 'Duplicate manifest row' }
-            if ((Get-FileHash (Join-Path $distribution $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Distribution mismatch' }
-            $seen[$name] = $digest
-          }
-          if ($seen.Count -ne 3) { throw 'Expected EXE ZIP and diagnostic metadata' }
-          $data = Join-Path $env:RUNNER_TEMP 'diagnostic-v7-test-data'
-          New-Item -ItemType Directory -Force -Path $data | Out-Null
-          $env:WOWTYPE_DATA_DIR = $data
-          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n", [Text.UTF8Encoding]::new($false))
-          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
-          $before = $env:PSModulePath
-          $info = New-Object Diagnostics.ProcessStartInfo
-          $info.FileName = Join-Path $distribution 'WowType-search-render-DIAGNOSTIC-v7-setup.exe'
-          $info.Arguments = '/S'
-          $info.UseShellExecute = $false
-          $p = [Diagnostics.Process]::Start($info)
-          if (-not $p -or -not $p.WaitForExit(180000)) { throw 'Diagnostic setup timeout; no fallback' }
-          "DIAGNOSTIC_SETUP_EXIT=$($p.ExitCode) PARENT_MODULE_PATH_UNCHANGED=$($before -ceq $env:PSModulePath)" | Tee-Object "$env:RUNNER_TEMP\diag-install.txt"
-          if ($p.ExitCode -ne 0) { throw 'Actual diagnostic EXE failed' }
-          $count = 0
-          foreach ($line in Get-Content (Join-Path $payload 'SHA256SUMS')) {
-            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed expected payload manifest' }
-            $digest = $Matches[1]; $name = $Matches[2]
-            if ((Get-FileHash (Join-Path $target $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Installed hash mismatch' }
-            ++$count
-          }
-          $hash = (Get-FileHash (Join-Path $target 'wowtype.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
-          $meta = Get-Content (Join-Path $distribution 'DIAGNOSTIC-TIP-METADATA.json') -Raw | ConvertFrom-Json
-          if ($hash -cne $meta.tipSha256 -or $meta.diagnosticExecutable -ne $false -or $meta.diagnosticVirtualBytes -ne 3968) { throw 'Installed diagnostic identity or section mismatch' }
-          if ((Get-Item $key).GetValue('') -ine (Join-Path $target 'wowtype.dll')) { throw 'Wrong COM registration' }
-          if (-not (Test-Path (Join-Path $target 'data\lexicon.tsv.wcache')) -or -not (Test-Path (Join-Path $target 'uninstall.exe'))) { throw 'Cache or uninstaller missing' }
-          "DIAGNOSTIC_INSTALLED_HASHES=PASS count=$count TIP_SHA256=$hash BUILD_ID=$($meta.buildId)" | Tee-Object -Append "$env:RUNNER_TEMP\diag-install.txt"
+          & .\scripts\test-search-render-diagnostic-installer-v7.ps1 -Payload "$env:RUNNER_TEMP\diag-payload" -Distribution "$env:RUNNER_TEMP\diag-distribution" -EvidenceRoot $env:RUNNER_TEMP
       - name: Compile unchanged original cold and candidate probes
         shell: cmd
         run: |
@@ -349,7 +314,7 @@ jobs:
           $manifest = [ordered]@{ schema=1; diagnosticOnly=$true; source=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; buildId=$meta.buildId; tipSha256=$meta.tipSha256; imageBytes=$meta.imageBytes; diagnosticBytes=3968; collectorSha256=(Get-FileHash (Join-Path $out 'SearchRenderDiagnosticCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); displayRepair='NOT_CLAIMED' }
           $manifest | ConvertTo-Json | Set-Content (Join-Path $out 'DIAGNOSTIC-MANIFEST.json') -Encoding utf8
           Copy-Item docs/windows-search-render-diagnostic-v7.md (Join-Path $out 'README-DIAGNOSTIC.md')
-          $command = '$m=Get-Content .\DIAGNOSTIC-MANIFEST.json -Raw|ConvertFrom-Json; .\SearchRenderDiagnosticCollector.exe --pid (Get-Process SearchHost).Id --seconds 15 --ack-read-only --expect-tip-sha256 $m.tipSha256 --expect-build-id $m.buildId | Set-Content -Encoding UTF8 "$HOME\wowtype-render-diagnostic-v7.json"'
+          $command = '$ErrorActionPreference="Stop"; $m=Get-Content .\DIAGNOSTIC-MANIFEST.json -Raw|ConvertFrom-Json; if($m.collectorSha256 -cnotmatch "^[0-9a-f]{64}$" -or (Get-FileHash .\SearchRenderDiagnosticCollector.exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $m.collectorSha256){throw "Collector hash mismatch"}; $session=(Get-Process -Id $PID).SessionId; $targets=@(Get-Process -Name SearchHost -ErrorAction Stop | Where-Object { $_.SessionId -eq $session }); if($targets.Count -ne 1){throw "Expected exactly one SearchHost in current session"}; .\SearchRenderDiagnosticCollector.exe --pid $targets[0].Id --seconds 15 --ack-read-only --expect-tip-sha256 $m.tipSha256 --expect-build-id $m.buildId | Set-Content -Encoding UTF8 "$HOME\wowtype-render-diagnostic-v7.json"'
           $command | Set-Content (Join-Path $out 'DIAGNOSTIC-COMMAND.txt') -Encoding utf8
           'TEMPORARY DIAGNOSTIC, NOT A DISPLAY FIX. Manual installation and restart only. Normal non-administrator collector; stop on access denial. No security settings changes. Records are numeric rendering state only, not typing/candidates/clipboard/screenshots. Return to the verified standard build after diagnosis.' | Set-Content (Join-Path $out 'DIAGNOSTIC-NOTICE.txt') -Encoding utf8
           $hashes = foreach ($file in Get-ChildItem -LiteralPath $out -File | Sort-Object Name) { "$((Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($file.Name)" }
