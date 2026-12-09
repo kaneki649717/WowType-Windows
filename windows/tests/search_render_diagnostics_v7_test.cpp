@@ -166,9 +166,9 @@ HWND createOwn() { return ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | W
 }
 #define D2D1CreateFactory fixture::factory
 #define DWriteCreateFactory fixture::writeFactory
-#define GetClientRect fixture::client
+#define GetClientRect(...) fixture::client(__VA_ARGS__)
 #define SetLayeredWindowAttributes fixture::alpha
-#define SetWindowPos fixture::position
+#define SetWindowPos(...) fixture::position(__VA_ARGS__)
 #define SetTimer fixture::timer
 #define KillTimer fixture::kill
 #define ShowWindow fixture::show
