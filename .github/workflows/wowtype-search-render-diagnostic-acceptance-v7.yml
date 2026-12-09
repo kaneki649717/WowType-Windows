@@ -1,0 +1,364 @@
+name: Search render DIAGNOSTIC v7 same-source package acceptance
+'on':
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths: [docs/patches/wowtype-search-render-diagnostic-v7.trigger]
+permissions:
+  contents: read
+concurrency:
+  group: wowtype-search-render-diagnostic-package-v7
+  cancel-in-progress: false
+jobs:
+  windows-preflight:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Preserve exact LF source
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble exact diagnostic and source/PE parser selftests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-search-render-diagnostics-v7.sh
+          mkdir -p build/diagnostic-preflight
+          node scripts/test-search-render-diagnostic-collector-v7.mjs | tee build/diagnostic-preflight/source-contract.json
+          node scripts/verify-search-render-diagnostic-pe-v7.mjs --self-test | tee build/diagnostic-preflight/file-gate-selftest.json
+      - name: Compile production equivalence fixture and actual collector
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /MT /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 windows/tests/search_render_diagnostics_v7_test.cpp windows/src/tsf/search_render_diagnostic_runtime_v7.cpp /Fe:build/diagnostic-preflight/diagnostics-test.exe /Fo:build/diagnostic-preflight/ /link user32.lib gdi32.lib ole32.lib d2d1.lib dwrite.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /utf-8 /EHsc /W4 /WX /MT /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/search_render_diagnostic_collector_v7.cpp /Fe:build/diagnostic-preflight/SearchRenderDiagnosticCollector.exe /Fo:build/diagnostic-preflight/collector.obj /link user32.lib advapi32.lib shell32.lib ole32.lib bcrypt.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+      - name: Execute isolated production comparisons and collector safety
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cases = @('success','animation','target-denied','target-retry','brush-denied','enddraw-denied','resources-denied','clientrect-failed','destroyed-hwnd','timer-failed','position-failed','alpha-failed','ordinary','nested-ordinary','same-hwnd-hide','replace-hwnd','protocol')
+          foreach ($case in $cases) {
+            $lines = & .\build\diagnostic-preflight\diagnostics-test.exe --case $case
+            $code = $LASTEXITCODE
+            $lines | Set-Content "build/diagnostic-preflight/$case.jsonl" -Encoding utf8
+            $lines
+            if ($code -ne 0) { throw "Diagnostic production equivalence failed: $case exit=$code" }
+            $summary = @($lines | ForEach-Object { $_ | ConvertFrom-Json })[-1]
+            if ($summary.result -ne 'SEARCH_RENDER_DIAGNOSTICS_PASS' -or $summary.failures -ne 0) { throw "Invalid case: $case" }
+          }
+          $rows = & .\build\diagnostic-preflight\SearchRenderDiagnosticCollector.exe --self-test
+          $code = $LASTEXITCODE
+          $rows | Set-Content build/diagnostic-preflight/collector-selftest.jsonl -Encoding utf8
+          $rows
+          $summary = @($rows | ForEach-Object { $_ | ConvertFrom-Json })[-1]
+          if ($code -ne 0 -or $summary.result -ne 'SELF_TEST_PASS' -or $summary.failed -ne 0 -or $summary.tests -lt 30 -or $summary.SearchHost -ne 'NOT_TESTED') { throw 'Collector selftest incomplete' }
+          $hex = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+          $blocked = & .\build\diagnostic-preflight\SearchRenderDiagnosticCollector.exe --pid $PID --seconds 1 --ack-read-only --expect-tip-sha256 $hex --expect-build-id $hex
+          $code = $LASTEXITCODE
+          $blocked | Set-Content build/diagnostic-preflight/foreign-rejection.json -Encoding utf8
+          if ($code -ne 20 -or ($blocked | ConvertFrom-Json).result -ne 'IDENTITY_OR_READ_PERMISSION_BLOCKED') { throw 'Foreign process accepted' }
+          $invalid = & .\build\diagnostic-preflight\SearchRenderDiagnosticCollector.exe --self-test --pid $PID
+          $code = $LASTEXITCODE
+          if ($code -ne 2 -or ($invalid | ConvertFrom-Json).result -ne 'INVALID_ARGUMENTS') { throw 'Selftest foreign override accepted' }
+          exit 0
+      - name: Verify actual collector imports and numeric section
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/test-search-render-diagnostic-collector-v7.mjs --pe build/diagnostic-preflight/SearchRenderDiagnosticCollector.exe --kind collector | tee build/diagnostic-preflight/collector-pe.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: diagnostic-v7-windows-preflight-evidence
+          path: |
+            build/diagnostic-preflight/*.json
+            build/diagnostic-preflight/*.jsonl
+            build/search-render-diagnostics/
+            build/final-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: diagnostic-v7-windows-tested-source
+          path: build/final-evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: diagnostic-v7-collector-internal
+          path: build/diagnostic-preflight/SearchRenderDiagnosticCollector.exe
+          if-no-files-found: error
+          retention-days: 7
+  build:
+    needs: windows-preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble same-source opt-in diagnostic
+        run: bash scripts/prepare-search-render-diagnostics-v7.sh
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: diagnostic-v7-windows-tested-source
+          path: ${{ runner.temp }}/diagnostic-tested-source
+      - name: Match tested Windows production source and all bundled data
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/diagnostic-tested-source"
+          test "$(cat "$evidence/base-source-commit.txt")" = "$GITHUB_SHA"
+          cmp build/final-evidence/source-files.sha256 "$evidence/source-files.sha256"
+          test "$(cut -d' ' -f1 build/final-evidence/materialized-source.sha256)" = "$(cut -d' ' -f1 "$evidence/materialized-source.sha256")"
+          cmp build/final-evidence/diagnostic-build-id.txt "$evidence/diagnostic-build-id.txt"
+          echo 'DIAGNOSTIC_TESTED_AND_PACKAGED_SOURCE_IDENTICAL=PASS'
+          count=0
+          while IFS=$'\t' read -r name version digest source; do
+            case "$name" in
+              ''|\#*) continue ;;
+              s2t.tsv) file=core/data/s2t.tsv ;;
+              lexicon.tsv|english.txt|words.lm|nnlm.bin|wubi86.tsv) file="dist/data/$name" ;;
+              *) exit 1 ;;
+            esac
+            [[ -n "$version" && -n "$source" && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            test -f "$file" && test ! -L "$file"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+            count=$((count+1))
+          done < dist/data/DATA-MANIFEST
+          test "$count" -eq 6
+      - name: Run core and real Composer/FIFO regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export XDG_DATA_HOME="$RUNNER_TEMP/diag-v7-core-data" XDG_CACHE_HOME="$RUNNER_TEMP/diag-v7-core-cache"
+          unset WOWTYPE_USER_DICT WOWTYPE_LEXICON WOWTYPE_LM WOWTYPE_ARPA WOWTYPE_S2T WOWTYPE_V6_LEGACY_STORE
+          cargo test --locked -p wowtype-core --no-default-features 2>&1 | tee build/final-evidence/core-no-default-tests.log
+          cargo build --locked -p wowtype-core --no-default-features
+          for test in personal_rank_cabi_test cold_engine_contract_test cold_composer_fifo_test; do
+            c++ -std=c++17 -O0 -Wall -Wextra -DWOWTYPE_COLD_DEFERRED -Icore/include -Iwindows/src/common windows/src/common/*.cpp "windows/tests/$test.cpp" target/debug/libwowtype_core.a -lpthread -ldl -lm -o "build/$test"
+            "build/$test" 2>&1 | tee "build/final-evidence/$test.log"
+          done
+          bash windows/test.sh 2>&1 | tee build/final-evidence/composer-small.log
+      - name: Full pinned build strict ABI PE and unchanged installer packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/search-render-diagnostic-v7"
+          mkdir -p "$work/context" "$work/dist" "$work/logs"
+          cp build/final-evidence/* "$work/logs/"
+          docker build --progress=plain --tag wowtype-search-diag-v7 --file windows/Dockerfile.cross "$work/context"
+          docker run --rm --init --interactive \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/mnt/wowtype-source,readonly" \
+            --mount "type=bind,source=$work/dist,target=/workspace/dist" \
+            --mount "type=bind,source=$work/logs,target=/workspace/build-logs" \
+            wowtype-search-diag-v7 bash -s <<'BUILD'
+          set -euo pipefail
+          mkdir /workspace/WowType
+          cp -R /mnt/wowtype-source/. /workspace/WowType/
+          cd /workspace/WowType
+          export RUSTUP_HOME=/opt/wowtype/rustup CARGO_HOME=/opt/wowtype/cargo RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=2
+          export PATH=/opt/wowtype/cargo/bin:/usr/lib/llvm-19/bin:/opt/wowtype/node-v24.22.3-linux-x64/bin:/opt/wowtype/powershell:$PATH
+          actual=$(git diff --cached --binary | sha256sum | cut -d' ' -f1)
+          expected=$(cut -d' ' -f1 /workspace/build-logs/materialized-source.sha256)
+          test "$actual" = "$expected"
+          printf '%s  diagnostic-container-staged-source\n' "$actual" | tee /workspace/build-logs/container-source.sha256
+          bash windows/build-docker.sh
+          bash scripts/abi-smoke.sh 2>&1 | tee /workspace/build-logs/abi-smoke.log
+          node scripts/verify-search-render-diagnostic-pe-v7.mjs --self-test
+          id=$(cat build/search-render-diagnostic-v7/build-id.txt)
+          payload=/workspace/dist/windows/WowType-0.7.14-windows-x64
+          node scripts/verify-search-render-diagnostic-pe-v7.mjs --dll "$payload/wowtype.dll" --build-id "$id" --out /workspace/build-logs/diagnostic-tip-pe.json
+          node scripts/test-search-render-diagnostic-collector-v7.mjs --pe "$payload/wowtype.dll" --kind tip | tee /workspace/build-logs/diagnostic-tip-imports.json
+          cd /workspace/dist/windows
+          cp WowType-0.7.14-windows-x64-setup.exe WowType-search-render-DIAGNOSTIC-v7-setup.exe
+          cp WowType-0.7.14-windows-x64.zip WowType-search-render-DIAGNOSTIC-v7.zip
+          cp /workspace/build-logs/diagnostic-tip-pe.json DIAGNOSTIC-TIP-METADATA.json
+          sha256sum WowType-search-render-DIAGNOSTIC-v7-setup.exe WowType-search-render-DIAGNOSTIC-v7.zip DIAGNOSTIC-TIP-METADATA.json > DIAGNOSTIC-BINARY-SHA256SUMS
+          cat DIAGNOSTIC-BINARY-SHA256SUMS
+          BUILD
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: diagnostic-v7-native-payload-internal
+          path: ${{ runner.temp }}/search-render-diagnostic-v7/dist/windows/WowType-0.7.14-windows-x64/
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: diagnostic-v7-installers-internal
+          path: |
+            ${{ runner.temp }}/search-render-diagnostic-v7/dist/windows/WowType-search-render-DIAGNOSTIC-v7-setup.exe
+            ${{ runner.temp }}/search-render-diagnostic-v7/dist/windows/WowType-search-render-DIAGNOSTIC-v7.zip
+            ${{ runner.temp }}/search-render-diagnostic-v7/dist/windows/DIAGNOSTIC-TIP-METADATA.json
+            ${{ runner.temp }}/search-render-diagnostic-v7/dist/windows/DIAGNOSTIC-BINARY-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: diagnostic-v7-full-build-evidence
+          path: |
+            ${{ runner.temp }}/search-render-diagnostic-v7/logs/
+            build/final-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+  actual-windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: diagnostic-v7-native-payload-internal
+          path: ${{ runner.temp }}/diag-payload
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: diagnostic-v7-installers-internal
+          path: ${{ runner.temp }}/diag-distribution
+      - name: Execute this diagnostic EXE without script fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'BLOCKED: no install permission; no elevation bypass' }
+          $target = Join-Path $env:ProgramFiles 'WowType'
+          $key = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}\InprocServer32'
+          if ((Test-Path $target) -or (Test-Path $key)) { throw 'Expected fresh runner' }
+          $payload = Join-Path $env:RUNNER_TEMP 'diag-payload'
+          $distribution = Join-Path $env:RUNNER_TEMP 'diag-distribution'
+          foreach ($line in Get-Content (Join-Path $payload 'SHA256SUMS')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed payload manifest' }
+            $digest = $Matches[1]; $name = $Matches[2]
+            if ((Get-FileHash (Join-Path $payload $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Payload mismatch' }
+          }
+          $seen = @{}
+          foreach ($line in Get-Content (Join-Path $distribution 'DIAGNOSTIC-BINARY-SHA256SUMS')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (WowType-search-render-DIAGNOSTIC-v7(?:-setup\.exe|\.zip)|DIAGNOSTIC-TIP-METADATA\.json)$') { throw 'Malformed diagnostic manifest' }
+            $digest = $Matches[1]; $name = $Matches[2]
+            if ($seen.ContainsKey($name)) { throw 'Duplicate manifest row' }
+            if ((Get-FileHash (Join-Path $distribution $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Distribution mismatch' }
+            $seen[$name] = $digest
+          }
+          if ($seen.Count -ne 3) { throw 'Expected EXE ZIP and diagnostic metadata' }
+          $data = Join-Path $env:RUNNER_TEMP 'diagnostic-v7-test-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:WOWTYPE_DATA_DIR = $data
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WOWTYPE_DATA_DIR=$data`n", [Text.UTF8Encoding]::new($false))
+          @('InitialMode=Chinese','WindowMode=Same','CheckUpdate=False','TypingStats=False','DeveloperMode=False','Translate=False','Voice=False') | Set-Content (Join-Path $data 'wowtype.conf') -Encoding utf8
+          $before = $env:PSModulePath
+          $info = New-Object Diagnostics.ProcessStartInfo
+          $info.FileName = Join-Path $distribution 'WowType-search-render-DIAGNOSTIC-v7-setup.exe'
+          $info.Arguments = '/S'
+          $info.UseShellExecute = $false
+          $p = [Diagnostics.Process]::Start($info)
+          if (-not $p -or -not $p.WaitForExit(180000)) { throw 'Diagnostic setup timeout; no fallback' }
+          "DIAGNOSTIC_SETUP_EXIT=$($p.ExitCode) PARENT_MODULE_PATH_UNCHANGED=$($before -ceq $env:PSModulePath)" | Tee-Object "$env:RUNNER_TEMP\diag-install.txt"
+          if ($p.ExitCode -ne 0) { throw 'Actual diagnostic EXE failed' }
+          $count = 0
+          foreach ($line in Get-Content (Join-Path $payload 'SHA256SUMS')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed expected payload manifest' }
+            $digest = $Matches[1]; $name = $Matches[2]
+            if ((Get-FileHash (Join-Path $target $name) -Algorithm SHA256).Hash -ine $digest) { throw 'Installed hash mismatch' }
+            ++$count
+          }
+          $hash = (Get-FileHash (Join-Path $target 'wowtype.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $meta = Get-Content (Join-Path $distribution 'DIAGNOSTIC-TIP-METADATA.json') -Raw | ConvertFrom-Json
+          if ($hash -cne $meta.tipSha256 -or $meta.diagnosticExecutable -ne $false -or $meta.diagnosticVirtualBytes -ne 3968) { throw 'Installed diagnostic identity or section mismatch' }
+          if ((Get-Item $key).GetValue('') -ine (Join-Path $target 'wowtype.dll')) { throw 'Wrong COM registration' }
+          if (-not (Test-Path (Join-Path $target 'data\lexicon.tsv.wcache')) -or -not (Test-Path (Join-Path $target 'uninstall.exe'))) { throw 'Cache or uninstaller missing' }
+          "DIAGNOSTIC_INSTALLED_HASHES=PASS count=$count TIP_SHA256=$hash BUILD_ID=$($meta.buildId)" | Tee-Object -Append "$env:RUNNER_TEMP\diag-install.txt"
+      - name: Compile unchanged original cold and candidate probes
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_cold_start_probe.cpp /Fe:tsf-cold-start-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/tsf_search_ui_probe.cpp /Fe:tsf-search-ui-probe.exe /link ole32.lib oleaut32.lib uuid.lib user32.lib imm32.lib dwmapi.lib
+          if errorlevel 1 exit /b 1
+      - name: Original cold three rounds then four candidate protocol routes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $results = @()
+          foreach ($round in 1..3) {
+            & .\tsf-cold-start-probe.exe 2>&1 | Tee-Object "$env:RUNNER_TEMP\diag-cold-$round.txt"
+            $results += "cold-$round=$LASTEXITCODE"
+          }
+          foreach ($control in @('edit','rich')) {
+            foreach ($show in @('native','host')) {
+              & .\tsf-search-ui-probe.exe --control $control --show $show --activate-once --hold-ms 0 2>&1 | Tee-Object "$env:RUNNER_TEMP\diag-ui-$control-$show.txt"
+              $results += "$control-$show=$LASTEXITCODE"
+            }
+          }
+          $results | Tee-Object "$env:RUNNER_TEMP\diag-native-results.txt"
+          'BOUNDARY diagnosticOnly=1 displayRepair=NOT_CLAIMED Windows11Search=NOT_TESTED pixels=NOT_OBSERVED actualDiagnosticExe=EXECUTED noScriptFallback=1' | Tee-Object "$env:RUNNER_TEMP\diag-boundaries.txt"
+          if (@($results | Where-Object { $_ -notmatch '=0$' }).Count -gt 0) { throw 'Original native regression failed or blocked' }
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: diagnostic-v7-actual-installer-evidence
+          path: |
+            ${{ runner.temp }}/diag-install.txt
+            ${{ runner.temp }}/diag-cold-*.txt
+            ${{ runner.temp }}/diag-ui-*.txt
+            ${{ runner.temp }}/diag-native-results.txt
+            ${{ runner.temp }}/diag-boundaries.txt
+          if-no-files-found: warn
+          retention-days: 7
+  bundle:
+    needs: [windows-preflight, build, actual-windows]
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: diagnostic-v7-installers-internal
+          path: ${{ runner.temp }}/diagnostic-delivery
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: diagnostic-v7-collector-internal
+          path: ${{ runner.temp }}/diagnostic-delivery
+      - name: Create explicit diagnostic manifest and user-controlled instructions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'diagnostic-delivery'
+          $meta = Get-Content (Join-Path $out 'DIAGNOSTIC-TIP-METADATA.json') -Raw | ConvertFrom-Json
+          if ($meta.result -ne 'DIAGNOSTIC_PE_SECTION_PASS' -or $meta.buildId -notmatch '^[0-9a-f]{64}$' -or $meta.tipSha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid producer diagnostic identity' }
+          $manifest = [ordered]@{ schema=1; diagnosticOnly=$true; source=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; buildId=$meta.buildId; tipSha256=$meta.tipSha256; imageBytes=$meta.imageBytes; diagnosticBytes=3968; collectorSha256=(Get-FileHash (Join-Path $out 'SearchRenderDiagnosticCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); displayRepair='NOT_CLAIMED' }
+          $manifest | ConvertTo-Json | Set-Content (Join-Path $out 'DIAGNOSTIC-MANIFEST.json') -Encoding utf8
+          Copy-Item docs/windows-search-render-diagnostic-v7.md (Join-Path $out 'README-DIAGNOSTIC.md')
+          $command = '$m=Get-Content .\DIAGNOSTIC-MANIFEST.json -Raw|ConvertFrom-Json; .\SearchRenderDiagnosticCollector.exe --pid (Get-Process SearchHost).Id --seconds 15 --ack-read-only --expect-tip-sha256 $m.tipSha256 --expect-build-id $m.buildId | Set-Content -Encoding UTF8 "$HOME\wowtype-render-diagnostic-v7.json"'
+          $command | Set-Content (Join-Path $out 'DIAGNOSTIC-COMMAND.txt') -Encoding utf8
+          'TEMPORARY DIAGNOSTIC, NOT A DISPLAY FIX. Manual installation and restart only. Normal non-administrator collector; stop on access denial. No security settings changes. Records are numeric rendering state only, not typing/candidates/clipboard/screenshots. Return to the verified standard build after diagnosis.' | Set-Content (Join-Path $out 'DIAGNOSTIC-NOTICE.txt') -Encoding utf8
+          $hashes = foreach ($file in Get-ChildItem -LiteralPath $out -File | Sort-Object Name) { "$((Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($file.Name)" }
+          $hashes | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          $hashes
+          $manifest | ConvertTo-Json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: WowType-search-render-DIAGNOSTIC-v7-verified
+          path: ${{ runner.temp }}/diagnostic-delivery/
+          if-no-files-found: error
+          retention-days: 7
