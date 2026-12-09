@@ -1,0 +1,76 @@
+name: Search render lifecycle production-function characterization
+'on':
+  push:
+    branches: [fix/windows-tsf-root-cause-v5]
+    paths:
+      - scripts/test-search-render-lifecycle-v7.mjs
+      - windows/tests/search_render_lifecycle_v7_test.cpp
+      - .github/workflows/wowtype-search-render-lifecycle-v7.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: search-render-lifecycle-v7
+  cancel-in-progress: false
+jobs:
+  characterize:
+    if: github.ref == 'refs/heads/fix/windows-tsf-root-cause-v5'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Keep exact materialization anchors LF
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble final v6 and extract exact production lifecycle functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-final-v6.sh
+          node --check scripts/test-search-render-lifecycle-v7.mjs
+          node scripts/test-search-render-lifecycle-v7.mjs
+          git rev-parse HEAD > build/search-render-lifecycle/base-source-commit.txt
+          git diff --cached --binary > build/search-render-lifecycle/materialized-source.patch
+          sha256sum --binary windows/src/tsf/candidate_window.cpp windows/src/tsf/candidate_motion.h build/search-render-lifecycle/production.inc > build/search-render-lifecycle/source-sha256.txt
+      - name: Compile actual extracted functions with Windows SDK
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 /W4 /WX /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN windows/tests/search_render_lifecycle_v7_test.cpp /Fe:build/search-render-lifecycle/characterize.exe /Fo:build/search-render-lifecycle/characterize.obj /link user32.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+          if errorlevel 1 exit /b 1
+      - name: Characterize self-owned HWND lifecycle without D2D or SearchHost
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $lines = & .\build\search-render-lifecycle\characterize.exe
+          $code = $LASTEXITCODE
+          $lines | Set-Content build/search-render-lifecycle/characterization.jsonl -Encoding utf8
+          $lines
+          if ($code -ne 0) { throw "Compiled lifecycle characterization failed: $code" }
+          $records = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
+          $summary = $records[-1]
+          if ($summary.result -ne 'CHARACTERIZATION_PASS' -or $summary.failures -ne 0 -or $summary.assertions -lt 45) { throw 'Incomplete characterization' }
+          if ($summary.D2D -ne 'NOT_EXECUTED' -or $summary.SearchHost -ne 'NOT_TESTED' -or $summary.product_changed -ne 0) { throw 'Invalid evidence boundary' }
+          $signature = @($records | Where-Object { $_.case -eq 'DOUBLE_PAINT_FALSE_MATCHES_EXTERNAL_SIGNATURE_NOT_PRODUCT_RED' })
+          if ($signature.Count -ne 1 -or $signature[0].paint_calls -ne 2 -or $signature[0].generic_show -lt 1 -or $signature[0].generic_hide -lt 1 -or $signature[0].ime_show -ne 0) { throw 'Expected double-failure signature not observed' }
+          Get-FileHash build/search-render-lifecycle/characterize.exe -Algorithm SHA256 | Format-List
+          'CHARACTERIZATION ONLY: controlled paint bool, D2D_NOT_EXECUTED, SearchHost_NOT_TESTED. Safe hide reproduction is not product red and not measured D2D HRESULT.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: search-render-lifecycle-v7-characterization
+          path: |
+            build/search-render-lifecycle/source-extraction.json
+            build/search-render-lifecycle/source-sha256.txt
+            build/search-render-lifecycle/base-source-commit.txt
+            build/search-render-lifecycle/production.inc
+            build/search-render-lifecycle/materialized-source.patch
+            build/search-render-lifecycle/characterization.jsonl
+          if-no-files-found: warn
+          retention-days: 7
