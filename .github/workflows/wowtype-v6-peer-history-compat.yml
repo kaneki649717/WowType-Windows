@@ -55,6 +55,18 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p wowtype-core --no-default-features --lib --no-run peer_learning::another_engine_learning_merged_from_disk_ranks_first 2>&1 | tee build/peer-history-evidence/compile-peer.log
+      - name: Remove only the owned stale peer fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, shutil, tempfile
+          p = pathlib.Path(tempfile.gettempdir()) / f'wowtype-peer-{os.getpid()}'
+          if p.exists() or p.is_symlink():
+              if p.is_symlink() or not p.is_dir(): raise SystemExit(f'refusing non-directory peer fixture: {p}')
+              shutil.rmtree(p)
+          print(f'PEER_FIXTURE_RESET={p}')
+          PY
       - name: Require the exact legacy-history regression red
         shell: bash
         run: |
@@ -72,15 +84,7 @@ jobs:
           source = pathlib.Path('core/src/lib.rs').read_text(encoding='utf-8')
           lines = [i for i, line in enumerate(source.splitlines(), 1) if line.strip() == 'assert_ne!(learned, first);']
           assert len(lines) == 1, f'original A6 assertion must occur once, got {lines}'
-          required = [
-              'running 1 test',
-              'peer_learning::another_engine_learning_merged_from_disk_ranks_first ... FAILED',
-              'assertion `left != right` failed',
-              'left: "是"',
-              'right: "是"',
-              f'lib.rs:{lines[0]}:',
-              'test result: FAILED. 0 passed; 1 failed; 0 ignored',
-          ]
+          required = ['running 1 test', 'peer_learning::another_engine_learning_merged_from_disk_ranks_first ... FAILED', 'assertion `left != right` failed', 'left: "是"', 'right: "是"', f'lib.rs:{lines[0]}:', 'test result: FAILED. 0 passed; 1 failed; 0 ignored']
           missing = [item for item in required if item not in log]
           assert status == 101 and not missing, f'not the expected A6 legacy peer red: status={status}, missing={missing}'
           print('PEER_HISTORY_BASE_RED=PASS; exact original A6 assertion failed with 是 == 是')
@@ -92,6 +96,18 @@ jobs:
           node scripts/apply-peer-history-promotion-v6.mjs --fallback-only
           git diff --cached --check
           git hash-object core/src/lib.rs core/src/ranking_reading_helpers_v6.rs | tee build/peer-history-evidence/fallback-source-hashes.txt
+      - name: Remove only the owned stale peer fixture before green
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, shutil, tempfile
+          p = pathlib.Path(tempfile.gettempdir()) / f'wowtype-peer-{os.getpid()}'
+          if p.exists() or p.is_symlink():
+              if p.is_symlink() or not p.is_dir(): raise SystemExit(f'refusing non-directory peer fixture: {p}')
+              shutil.rmtree(p)
+          print(f'PEER_FIXTURE_RESET={p}')
+          PY
       - name: Require the unchanged peer test and B TSV reload green
         shell: bash
         run: |
