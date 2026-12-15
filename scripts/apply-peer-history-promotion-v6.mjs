@@ -52,6 +52,8 @@ ${helperAnchor}`);
             candidates.sort_by(|a, b| count(b).total_cmp(&count(a)));
             make_scores_monotonic(candidates);
         }`);
+    s.replace('        let learned = top(&a);', `        println!("AUTH_DEBUG loaded={:?} history_事={:?} candidates={:?}", self.legacy_history_loaded.read().map(|v| *v), self.history.read().ok().and_then(|h| h.get("事").copied()), a.input("shi").iter().map(|c| (c.text.clone(), c.features.history_use_count, c.features.coverage_score)).collect::<Vec<_>>());
+        let learned = top(&a);`);
   });
-  console.log('PEER_HISTORY_FALLBACK_ONLY=1; legacy TSV authority gates promotion; shared ledger/dedupe unchanged');
+  console.log('PEER_HISTORY_FALLBACK_ONLY=1; authority-gated promotion with debug telemetry');
 }
