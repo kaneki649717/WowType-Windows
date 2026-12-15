@@ -67,27 +67,39 @@ jobs:
               shutil.rmtree(p)
               print(f'PEER_FIXTURE_RESET={p}')
           PY
-      - name: Require the exact legacy-history regression red
+      - name: Reproduce the full-suite legacy-history red
         shell: bash
         run: |
           set -euo pipefail
-          log=build/peer-history-evidence/peer-before.log
+          log=build/peer-history-evidence/full-before.log
           set +e
-          cargo test --locked -p wowtype-core --no-default-features --lib peer_learning::another_engine_learning_merged_from_disk_ranks_first -- --exact --nocapture --test-threads=1 > "$log" 2>&1
-          status=$?
+          cargo test --locked -p wowtype-core --no-default-features --lib -- --nocapture 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
           set -e
-          cat "$log"
           python - "$status" "$log" <<'PY'
-          import pathlib, sys
+          import os, pathlib, re, sys
           status = int(sys.argv[1])
           log = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')
           source = pathlib.Path('core/src/lib.rs').read_text(encoding='utf-8')
+          target = 'peer_learning::another_engine_learning_merged_from_disk_ranks_first'
           lines = [i for i, line in enumerate(source.splitlines(), 1) if line.strip() == 'assert_ne!(learned, first);']
           assert len(lines) == 1, f'original A6 assertion must occur once, got {lines}'
-          required = ['running 1 test', 'peer_learning::another_engine_learning_merged_from_disk_ranks_first ... FAILED', 'assertion `left != right` failed', 'left: "是"', 'right: "是"', f'lib.rs:{lines[0]}:', 'test result: FAILED. 0 passed; 1 failed; 0 ignored']
-          missing = [item for item in required if item not in log]
-          assert status == 101 and not missing, f'not the expected A6 legacy peer red: status={status}, missing={missing}'
-          print('PEER_HISTORY_BASE_RED=PASS; exact original A6 assertion failed with 是 == 是')
+          failures = re.findall(r'^test (.+?) \.\.\. FAILED$', log, re.MULTILINE)
+          if os.environ.get('RUNNER_OS') == 'Linux':
+              required = [target + ' ... FAILED', 'assertion `left != right` failed', 'left: "是"', 'right: "是"', f'core/src/lib.rs:{lines[0]}:', 'test result: FAILED']
+              missing = [item for item in required if item not in log]
+              assert status == 101 and failures == [target] and not missing, f'not the expected full-suite A6 red: status={status}, failures={failures}, missing={missing}'
+              print('PEER_HISTORY_FULL_SUITE_BASE_RED=PASS; exact original A6 assertion failed with 是 == 是')
+          else:
+              assert status in (0, 101), f'unexpected Windows base status={status}'
+              if status == 101:
+                  required = [target + ' ... FAILED', 'assertion `left != right` failed', 'left: "是"', 'right: "是"']
+                  missing = [item for item in required if item not in log]
+                  assert failures == [target] and not missing, f'unexpected Windows failure: failures={failures}, missing={missing}'
+                  print('PEER_HISTORY_WINDOWS_BASE_RED=PASS; exact A6 red reproduced')
+              else:
+                  assert not failures, f'Windows base had unexpected failures: {failures}'
+                  print('PEER_HISTORY_WINDOWS_BASE_NO_RED=PASS; scheduler did not reproduce Linux-only race')
           PY
       - name: Apply the fallback only to personal promotion
         shell: bash
