@@ -14,7 +14,7 @@ const promotionAnchor = `        let count = |c: &Candidate| self.candidate_pick
         }`;
 const engineFieldAnchor = '    history: RwLock<HashMap<String, HistoryEntry>>,\n';
 const engineCtorAnchor = '            history: RwLock::new(HashMap::new()),\n';
-const loaderLine = '        self.drop_forgotten_user_words();';
+const loaderDropAnchor = '        drop((history, pairs, new_words, forgotten, english));\n';
 const occurrences = (text, needle) => text.split(needle).length - 1;
 
 if (mode === '--base-check') {
@@ -24,7 +24,7 @@ if (mode === '--base-check') {
   if (lib.includes('legacy_history_loaded')) throw new Error('Legacy authority flag already present');
   if (occurrences(helper, helperAnchor) !== 1) throw new Error('Expected one v6 helper anchor');
   if (occurrences(lib, promotionAnchor) !== 1) throw new Error('Expected one v6 promotion anchor');
-  if (occurrences(lib, loaderLine) !== 1) throw new Error('Expected one history loader authority line');
+  if (occurrences(lib, loaderDropAnchor) !== 1) throw new Error('Expected one history loader drop anchor');
   console.log('PEER_HISTORY_BASE_ONLY=1; legacy authority and promotion fallback absent');
 } else {
   edit(helperPath, s => {
@@ -46,8 +46,7 @@ ${helperAnchor}`);
   edit('core/src/lib.rs', s => {
     s.replace(engineFieldAnchor, `${engineFieldAnchor}    legacy_history_loaded: RwLock<bool>,\n`);
     s.replace(engineCtorAnchor, `${engineCtorAnchor}            legacy_history_loaded: RwLock::new(false),\n`);
-    s.replace(loaderLine, `${loaderLine}
-        if let Ok(mut loaded) = self.legacy_history_loaded.write() { *loaded = true; }`);
+    s.replace(loaderDropAnchor, `${loaderDropAnchor}        if let Ok(mut loaded) = self.legacy_history_loaded.write() { *loaded = true; }\n`);
     s.replace(promotionAnchor, `        let count = |c: &Candidate| self.legacy_promotion_pick_count_v6(c);
         if candidates.iter().any(|c| count(c) > 0.0) {
             candidates.sort_by(|a, b| count(b).total_cmp(&count(a)));
