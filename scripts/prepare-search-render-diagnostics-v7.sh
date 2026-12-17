@@ -5,13 +5,17 @@ export LC_ALL=C
 cd "$(dirname "$0")/.."
 bash scripts/prepare-final-v6.sh
 # Diagnostic acceptance must use the same authority-gated peer fallback as the
-# verified v6 peer workflow; otherwise the Linux full-core phase is an older
-# lineage and can fail on the known peer A6 assertion before testing diagnostics.
+# verified v6 peer workflow; otherwise Linux full-core tests use an older lineage.
 node --check scripts/apply-peer-history-promotion-v6.mjs
 node scripts/apply-peer-history-promotion-v6.mjs --fallback-only
-# Keep the diagnostic full-core run isolated from stale peer fixtures left by
-# any earlier cloud test process. This removes only synthetic wowtype-peer-*
-# directories under the runner temp root, matching the peer compatibility gate.
+# The legacy peer test fixture is keyed by process id and shared by peer tests.
+# Serialize the diagnostic full-core suite to avoid concurrent fixture races.
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  printf '%s\n' 'RUST_TEST_THREADS=1' >> "$GITHUB_ENV"
+  printf '%s\n' 'DIAGNOSTIC_CORE_TEST_THREADS=1'
+fi
+# Remove only synthetic peer fixtures under the runner temp root, matching the
+# peer compatibility gate. Refuse symlinks and non-directory matches.
 python - <<'PY'
 import pathlib, shutil, tempfile
 for path in pathlib.Path(tempfile.gettempdir()).glob('wowtype-peer-*'):
