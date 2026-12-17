@@ -1,5 +1,8 @@
 FROM ubuntu@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
 
+# Keep the PID-scoped peer-history fixtures deterministic in full workspace tests.
+ENV RUST_TEST_THREADS=1
+
 RUN --mount=type=cache,id=wowtype-windows-dev-apt-archives,target=/var/cache/wowtype-apt,sharing=locked \
     --mount=type=cache,id=wowtype-windows-dev-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     set -eu; \
