@@ -45,6 +45,17 @@ fn exact_pick(engine: &Engine, input: &str, word: &str) -> (String, f32, f32, f3
         core_candidate.features.prefix_completion, core_candidate.features.fuzzy, count)
 }
 
+fn crowded_jin_lexicon(count: usize) -> MemoryLexicon {
+    let mut tsv = String::from("jin\t锦\t1\njin\t今\t9000000\n");
+    // Give every synthetic distractor a full-coverage jin reading and a much
+    // stronger base frequency, pushing 锦 beyond the five-item first page.
+    for n in 0..count {
+        let text = char::from_u32(0x4e00 + n as u32).unwrap().to_string();
+        tsv.push_str(&format!("jin\t{text}\t{}\n", 8_000_000 - n as u64));
+    }
+    MemoryLexicon::from_tsv_str(&tsv).unwrap()
+}
+
 #[test]
 fn v6_focused_exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart() {
     let dir = Store::new();
@@ -71,6 +82,34 @@ fn v6_focused_exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_re
     start(&restored, &dir.0);
     assert_eq!(restored.personal_reading_count_v6("锦", "jin"), 3);
     assert_eq!(restored.input("jin")[0].text, "锦", "jin preference survives restart");
+}
+
+#[test]
+fn v6_focused_jin_long_tail_is_selectable_and_promoted_after_repeated_exact_picks() {
+    let dir = Store::new();
+    let make = || Engine::new(Arc::new(crowded_jin_lexicon(120)), Arc::new(BigramLm::default()))
+        .with_config(EngineConfig { max_candidates: 200, ..EngineConfig::default() });
+    let engine = make();
+    start(&engine, &dir.0);
+    let initial = engine.input("jin");
+    let initial_index = initial.iter().position(|c| c.text == "锦").expect("long-tail 锦 remains selectable");
+    assert!(initial_index >= 5, "fixture should force 锦 out of the first page: index={initial_index}");
+    println!("V6_JIN_LONG_TAIL initial_count={} 锦_index={} first={}", initial.len(), initial_index, initial[0].text);
+    for expected in 1..=3 {
+        let (word, _, coverage, completion, fuzzy, count) = exact_pick(&engine, "jin", "锦");
+        assert_eq!(word, "锦");
+        assert_eq!(coverage, 1.0);
+        assert_eq!(completion, 0.0);
+        assert!(!fuzzy);
+        assert_eq!(count, expected);
+        let candidates = engine.input("jin");
+        println!("V6_JIN_LONG_TAIL_PICK count={count} top={} chosen={:?}", candidates[0].text, candidates.iter().find(|c| c.text == "锦"));
+        assert_eq!(candidates[0].text, "锦", "LONG_TAIL_EXACT_PICK_MUST_PROMOTE");
+    }
+    engine.save_learning().unwrap();
+    let restored = make();
+    start(&restored, &dir.0);
+    assert_eq!(restored.input("jin")[0].text, "锦", "long-tail jin preference survives restart");
 }
 
 #[test]
