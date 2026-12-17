@@ -1,5 +1,5 @@
 // Apply after the existing ranking compatibility materializer has registered
-// ranking_compat_v6_tests. Only adds a separate test module: no product changes.
+// ranking_compat_v6_tests. Adds only a separate fixture module; product code untouched.
 import { edit } from './preview-edit.mjs';
 const mode = process.argv[2] ?? '--combined';
 if (!['--tests-only', '--fixes-only', '--combined'].includes(mode)) throw new Error('Expected --tests-only, --fixes-only, or --combined');
