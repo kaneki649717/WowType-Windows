@@ -9,6 +9,17 @@ bash scripts/prepare-final-v6.sh
 # lineage and can fail on the known peer A6 assertion before testing diagnostics.
 node --check scripts/apply-peer-history-promotion-v6.mjs
 node scripts/apply-peer-history-promotion-v6.mjs --fallback-only
+# Keep the diagnostic full-core run isolated from stale peer fixtures left by
+# any earlier cloud test process. This removes only synthetic wowtype-peer-*
+# directories under the runner temp root, matching the peer compatibility gate.
+python - <<'PY'
+import pathlib, shutil, tempfile
+for path in pathlib.Path(tempfile.gettempdir()).glob('wowtype-peer-*'):
+    if path.is_symlink() or not path.is_dir():
+        raise SystemExit(f'refusing non-directory peer fixture: {path}')
+    shutil.rmtree(path)
+    print(f'PEER_FIXTURE_RESET={path}')
+PY
 # Capture the unmodified production functions BEFORE the diagnostic overlay.
 node scripts/test-search-render-lifecycle-v7.mjs
 node scripts/test-search-render-diagnostics-v7.mjs --baseline
