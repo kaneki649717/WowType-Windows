@@ -99,8 +99,8 @@ fn v6_focused_jin_long_tail_is_selectable_and_promoted_after_repeated_exact_pick
     let low = initial.iter().find(|c| c.text == "锦").expect("long-tail 锦 remains selectable");
     let initial_index = initial.iter().position(|c| c.text == "锦").unwrap();
     assert!(initial_index >= 5, "fixture should force 锦 out of the first page: index={initial_index}");
-    assert!(low.features.history_use_count == 0.0 && low.features.coverage_score < 1.0,
-        "锦 should first be introduced by the low-metadata long-tail path: {low:?}");
+    assert!(low.features.history_use_count == 0.0 && low.features.coverage_score == 1.0 && low.features.prob == 0.0,
+        "锦 should first be introduced by the low-score long-tail path: {low:?}");
     println!("V6_JIN_LONG_TAIL initial_count={} 锦_index={} candidate={low:?}", initial.len(), initial_index);
     for expected in 1..=3 {
         let (word, _, coverage, completion, fuzzy, count) = exact_pick(&engine, "jin", "锦");
