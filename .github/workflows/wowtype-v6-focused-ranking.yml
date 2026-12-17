@@ -51,6 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p wowtype-core --no-default-features --lib ranking_focused_v6_tests::v6_focused_exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart -- --exact --nocapture --test-threads=1 2>&1 | tee build/focused-ranking-evidence/jin-exact-pick.log
+          cargo test --locked -p wowtype-core --no-default-features --lib ranking_focused_v6_tests::v6_focused_jin_long_tail_is_selectable_and_promoted_after_repeated_exact_picks -- --exact --nocapture --test-threads=1 2>&1 | tee build/focused-ranking-evidence/jin-long-tail.log
           cargo test --locked -p wowtype-core --no-default-features --lib ranking_focused_v6_tests::v6_focused_stale_user_ni_alias_does_not_override_real_ni_after_store_start -- --exact --nocapture --test-threads=1 2>&1 | tee build/focused-ranking-evidence/stale-ni-alias.log
       - name: Preserve all core regressions
         shell: bash
