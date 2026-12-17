@@ -39,9 +39,9 @@ fn exact_pick(engine: &Engine, input: &str, word: &str) -> (String, f32, f32, f3
     (selected.text, core_candidate.features.history_use_count, core_candidate.features.coverage_score, core_candidate.features.prefix_completion, core_candidate.features.fuzzy, count)
 }
 #[test]
-fn exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart() {
+fn v6_focused_exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart() {
     let dir = Store::new();
-    let make = || Engine::new(Arc::new(MemoryLexicon::from_tsv_str("jin\t今\t9000000\njin\t锦\t1\n").unwrap()), Arc::new(BigramLm::default()))
+    let make = || Engine::new(Arc::new(MemoryLexicon::from_tsv_str("jin\t今\t9000000\njin\t锦\t1\").unwrap()), Arc::new(BigramLm::default()))
         .with_config(EngineConfig { max_candidates: 100, ..EngineConfig::default() });
     let engine = make(); start(&engine, &dir.0);
     assert_eq!(engine.input("jin")[0].text, "今", "fixture needs a strong initial frequency distractor");
@@ -59,9 +59,9 @@ fn exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart() {
     assert_eq!(restored.input("jin")[0].text, "锦", "jin preference survives restart");
 }
 #[test]
-fn old_ni_alias_is_not_reintroduced_by_loaded_user_tsv_after_store_start() {
+fn v6_focused_stale_user_ni_alias_does_not_override_real_ni_after_store_start() {
     let dir = Store::new();
-    let lex = MemoryLexicon::from_tsv_str("ne\t呢\t179349\nni\t你\t1422192\nni\t呢\t1\n").unwrap();
+    let lex = MemoryLexicon::from_tsv_str("ne\t呢\t179349\nni\t你\t1422192\nni\t呢\t1\").unwrap();
     let engine = Engine::new(Arc::new(lex), Arc::new(BigramLm::default()));
     let user = dir.0.join("user.tsv");
     std::fs::write(&user, "ni\t呢\t8000000\n").unwrap();
