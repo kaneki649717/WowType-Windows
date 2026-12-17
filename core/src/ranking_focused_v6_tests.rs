@@ -88,13 +88,20 @@ fn v6_focused_exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_re
 fn v6_focused_jin_long_tail_is_selectable_and_promoted_after_repeated_exact_picks() {
     let dir = Store::new();
     let make = || Engine::new(Arc::new(crowded_jin_lexicon(120)), Arc::new(BigramLm::default()))
-        .with_config(EngineConfig { max_candidates: 200, ..EngineConfig::default() });
+        .with_config(EngineConfig {
+            beam: BeamConfig { beam_size: 1, max_expansions_per_state: 1, ..BeamConfig::default() },
+            max_candidates: 200,
+            ..EngineConfig::default()
+        });
     let engine = make();
     start(&engine, &dir.0);
     let initial = engine.input("jin");
-    let initial_index = initial.iter().position(|c| c.text == "锦").expect("long-tail 锦 remains selectable");
+    let low = initial.iter().find(|c| c.text == "锦").expect("long-tail 锦 remains selectable");
+    let initial_index = initial.iter().position(|c| c.text == "锦").unwrap();
     assert!(initial_index >= 5, "fixture should force 锦 out of the first page: index={initial_index}");
-    println!("V6_JIN_LONG_TAIL initial_count={} 锦_index={} first={}", initial.len(), initial_index, initial[0].text);
+    assert!(low.features.history_use_count == 0.0 && low.features.coverage_score < 1.0,
+        "锦 should first be introduced by the low-metadata long-tail path: {low:?}");
+    println!("V6_JIN_LONG_TAIL initial_count={} 锦_index={} candidate={low:?}", initial.len(), initial_index);
     for expected in 1..=3 {
         let (word, _, coverage, completion, fuzzy, count) = exact_pick(&engine, "jin", "锦");
         assert_eq!(word, "锦");
