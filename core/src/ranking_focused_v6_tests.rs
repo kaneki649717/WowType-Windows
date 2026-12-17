@@ -16,28 +16,33 @@ fn start(engine: &Engine, dir: &std::path::Path) {
     engine.save_learning().unwrap();
 }
 fn exact_pick(engine: &Engine, input: &str, word: &str) -> (String, f32, f32, f32, bool, u64) {
+    let core_candidate = engine.input(input).into_iter().find(|c| c.text == word)
+        .unwrap_or_else(|| panic!("missing core candidate {word}/{input}"));
+    assert_eq!(core_candidate.pinyin, input, "core candidate is not the exact requested full reading");
+    assert_eq!(core_candidate.features.coverage_score, 1.0);
+    assert_eq!(core_candidate.features.typo_count, 0.0);
+    assert_eq!(core_candidate.features.prefix_completion, 0.0);
+    assert_eq!(core_candidate.features.full_jianpin, 0.0);
+    assert!(!core_candidate.features.fuzzy);
+
+    // Use the actual session selection path so this exercises the same learning callback as the UI.
     let mut session = Session::with_engine(engine);
     session.configure(Config { page_size: 5, emoji_suggest: false, date_time: false, ..Config::default() });
     for ch in input.chars() { session.key(&Key::char(ch)); }
     let candidates = session.candidates();
-    let i = candidates.iter().position(|c| c.text == word).unwrap_or_else(|| panic!("missing {word}/{input}: {candidates:?}"));
+    let i = candidates.iter().position(|c| c.text == word).unwrap_or_else(|| panic!("missing session candidate {word}/{input}: {candidates:?}"));
     let selected = candidates[i].clone();
-    assert_eq!(selected.pinyin, input, "picked candidate is not the exact requested full reading");
-    assert_eq!(selected.features.coverage_score, 1.0);
-    assert_eq!(selected.features.typo_count, 0.0);
-    assert_eq!(selected.features.prefix_completion, 0.0);
-    assert_eq!(selected.features.full_jianpin, 0.0);
-    assert!(!selected.features.fuzzy);
+    assert_eq!(selected.pinyin, input, "session selection is not the exact requested full reading");
     assert_eq!(session.choose(i).commit.as_deref(), Some(word));
     engine.set_context("");
     let count = engine.personal_reading_count_v6(word, input);
-    (selected.text, selected.features.history_use_count, selected.features.coverage_score, selected.features.prefix_completion, selected.features.fuzzy, count)
+    (selected.text, core_candidate.features.history_use_count, core_candidate.features.coverage_score, core_candidate.features.prefix_completion, core_candidate.features.fuzzy, count)
 }
 #[test]
 fn exact_jin_picks_promote_low_frequency_jin_candidate_and_survive_restart() {
     let dir = Store::new();
-    let lex = MemoryLexicon::from_tsv_str("jin\t今\t9000000\njin\t锦\t1\n").unwrap();
-    let make = || Engine::new(Arc::new(lex.clone()), Arc::new(BigramLm::default())).with_config(EngineConfig { max_candidates: 100, ..EngineConfig::default() });
+    let make = || Engine::new(Arc::new(MemoryLexicon::from_tsv_str("jin\t今\t9000000\njin\t锦\t1\n").unwrap()), Arc::new(BigramLm::default()))
+        .with_config(EngineConfig { max_candidates: 100, ..EngineConfig::default() });
     let engine = make(); start(&engine, &dir.0);
     assert_eq!(engine.input("jin")[0].text, "今", "fixture needs a strong initial frequency distractor");
     for expected in 1..=3 {
